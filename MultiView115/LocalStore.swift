@@ -133,9 +133,16 @@ final class LocalStore: ObservableObject {
         data.favoriteItems.removeAll { $0.folderId == folderId }
         save()
     }
+    /// 与 List.onMove 语义一致的元素移动（手写实现，不依赖框架扩展）
+    static func moveElements<T>(_ array: inout [T], from source: IndexSet, to destination: Int) {
+        let moving = source.sorted().map { array[$0] }
+        for idx in source.sorted(by: >) { array.remove(at: idx) }
+        let insertAt = destination - source.filter { $0 < destination }.count
+        array.insert(contentsOf: moving, at: max(0, min(insertAt, array.count)))
+    }
     func moveFolder(from source: IndexSet, to destination: Int) {
         var custom = data.favoriteFolders.filter { !$0.isDefault }.sorted { $0.sortOrder < $1.sortOrder }
-        custom.move(fromOffsets: source, toOffset: destination)
+        Self.moveElements(&custom, from: source, to: destination)
         for (i, f) in custom.enumerated() {
             if let idx = data.favoriteFolders.firstIndex(where: { $0.folderId == f.folderId }) {
                 data.favoriteFolders[idx].sortOrder = i
@@ -172,7 +179,7 @@ final class LocalStore: ObservableObject {
         if let idx = data.profiles.firstIndex(where: { $0.profileId == id }) { data.profiles[idx].filters = filters; save() }
     }
     func moveProfiles(from source: IndexSet, to destination: Int) {
-        data.profiles.move(fromOffsets: source, toOffset: destination); save()
+        Self.moveElements(&data.profiles, from: source, to: destination); save()
     }
 
     // MARK: 备份导出/导入（脚本格式）
@@ -188,7 +195,7 @@ final class LocalStore: ObservableObject {
         let fmt = ISO8601DateFormatter()
         return BackupFile(exportedAt: fmt.string(from: Date()), data: dataPart)
     }
-    func importBackup(_ backup: BackupFile, replace: Bool) -> (round: BackupRound?) {
+    func importBackup(_ backup: BackupFile, replace: Bool) -> BackupRound? {
         let d = backup.data
         if replace {
             data.preferences = [:]; data.profiles = []; data.recentDirectories = []
