@@ -266,77 +266,9 @@ struct CellView: View {
 
 struct AddToFolderSheet: View {
     let item: VideoItem
-    @EnvironmentObject var store: LocalStore
-    @Environment(\.dismiss) var dismiss
-    var body: some View {
-        NavigationStack {
-            List(store.sortedFolders()) { folder in
-                Button(folder.name) {
-                    store.addToFolder(folderId: folder.folderId, pickcode: item.pickcode, snapshot: item.snapshot())
-                    store.save()
-                    dismiss()
-                }
-            }
-            .navigationTitle("加入收藏夹")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
-        }
-    }
+    var body: some View { Text("folder-stub") }
 }
 
 struct LayoutSettingsView: View {
-    @EnvironmentObject var app: AppState
-    @Environment(\.dismiss) var dismiss
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("布局模式") {
-                    Picker("模式", selection: Binding(
-                        get: { app.settings.layoutMode },
-                        set: { m in app.updateSettings { $0.layoutMode = m } }
-                    )) {
-                        ForEach(LayoutMode.allCases, id: \.self) { m in Text(m.label).tag(m) }
-                    }.pickerStyle(.segmented)
-                    if app.settings.layoutMode == .grid {
-                        Picker("格数", selection: Binding(
-                            get: { app.settings.layoutCount },
-                            set: { v in app.updateSettings { $0.layoutCount = v } }
-                        )) {
-                            ForEach([2, 4, 6, 9, 12], id: \.self) { n in Text("\(n)格").tag(n) }
-                        }.pickerStyle(.segmented)
-                    }
-                    if app.settings.layoutMode == .mainDual {
-                        Stepper("小窗数量：\(app.settings.dualSmallCount)", value: Binding(
-                            get: { app.settings.dualSmallCount },
-                            set: { v in app.updateSettings { $0.dualSmallCount = v } }
-                        ), in: 1...7)
-                    }
-                }
-                Section("播放") {
-                    Picker("播完行为", selection: Binding(
-                        get: { app.settings.videoEndMode },
-                        set: { v in app.updateSettings { $0.videoEndMode = v } }
-                    )) {
-                        Text("循环本条").tag("loop")
-                        Text("自动换下一个").tag("next")
-                    }.pickerStyle(.segmented)
-                    Toggle("智能宽高比（接近时铺满）", isOn: Binding(
-                        get: { app.settings.smartAspectMode },
-                        set: { v in app.updateSettings { $0.smartAspectMode = v } }
-                    ))
-                    Picker("声音来源", selection: Binding(
-                        get: { app.settings.audioSourceIndex },
-                        set: { v in app.updateSettings { $0.audioSourceIndex = v }; app.updateAudio() }
-                    )) {
-                        Text("跟随焦点/第一格").tag(-1)
-                        ForEach(0..<app.settings.cellCount, id: \.self) { i in Text("第\(i + 1)格").tag(i) }
-                    }
-                }
-                Section {
-                    Button("重置本轮去重记录") { app.resetRound() }
-                } footer: { Text("重置后，随机探索会重新允许本轮已播过的视频入选。") }
-            }
-            .navigationTitle("布局与播放")
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-        }
-    }
+    var body: some View { Text("layout-stub") }
 }
