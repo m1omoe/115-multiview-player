@@ -1,0 +1,137 @@
+import SwiftUI
+import AVKit
+import AVFoundation
+
+/// 单格播放器：一个 AVPlayer 播 HLS（AVURLAsset 带 Cookie/Referer 头，VideoToolbox 硬解）。
+final class CellController: ObservableObject, Identifiable {
+    let index: Int
+    var id: Int { index }
+    let player = AVPlayer()
+    @Published var item: VideoItem? = nil
+    @Published var status: String = "待机"
+    @Published var isLoading = false
+    @Published var isLocked = false
+    @Published var isPausedByUser = false
+    @Published var variants: [API115.Variant] = []
+    @Published var selectedVariant: API115.Variant? = nil
+    @Published var qualityLabel: String = ""
+    @Published var videoSize: CGSize = .zero
+    var onEnded: ((CellController) -> Void)?
+    var onFailed: ((CellController, String) -> Void)?
+    private var endObserver: NSObjectProtocol?
+    private var statusObserver: NSKeyValueObservation?
+    private var sizeObserver: NSKeyValueObservation?
+    private var generation = 0
+
+    init(index: Int) {
+        self.index = index
+        player.actionAtItemEnd = .pause
+    }
+    deinit {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        statusObserver?.invalidate(); sizeObserver?.invalidate()
+    }
+    var isMain: Bool = false  // 由会话按布局设置
+
+    func load(item: VideoItem, variants: [API115.Variant], variant: API115.Variant, autoplay: Bool) {
+        generation += 1
+        let gen = generation
+        self.item = item
+        self.variants = variants
+        applyVariant(variant, autoplay: autoplay, gen: gen)
+        status = "播放中"
+    }
+    func applyVariant(_ variant: API115.Variant, autoplay: Bool, gen: Int? = nil) {
+        let g = gen ?? generation
+        selectedVariant = variant
+        qualityLabel = variant.label
+        let headers: [String: String] = [
+            "Referer": "https://115.com/",
+            "User-Agent": CookieVault.userAgent,
+            "Cookie": CookieVault.shared.headerValue
+        ]
+        let asset = AVURLAsset(url: variant.url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let pi = AVPlayerItem(asset: asset)
+        pi.preferredForwardBufferDuration = 8
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: pi, queue: .main) { [weak self] _ in
+            guard let self = self, self.generation == g else { return }
+            self.onEnded?(self)
+        }
+        statusObserver?.invalidate()
+        statusObserver = pi.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard let self = self, self.generation == g else { return }
+            if item.status == .failed {
+                let msg = item.error?.localizedDescription ?? "播放失败"
+                DispatchQueue.main.async { self.onFailed?(self, msg) }
+            }
+        }
+        sizeObserver?.invalidate()
+        sizeObserver = pi.observe(\.presentationSize, options: [.new]) { [weak self] item, _ in
+            guard let self = self else { return }
+            DispatchQueue.main.async { self.videoSize = item.presentationSize }
+        }
+        player.replaceCurrentItem(with: pi)
+        isPausedByUser = !autoplay
+        if autoplay { player.play() } else { player.pause() }
+    }
+    func switchQuality(_ variant: API115.Variant) {
+        let wasPlaying = player.timeControlStatus == .playing
+        let t = player.currentTime()
+        applyVariant(variant, autoplay: wasPlaying)
+        player.seek(to: t)
+    }
+    func togglePlay() {
+        if player.timeControlStatus == .playing { player.pause(); isPausedByUser = true }
+        else { player.play(); isPausedByUser = false }
+    }
+    func restart() { player.seek(to: .zero); player.play(); isPausedByUser = false }
+    func stop() {
+        generation += 1
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        item = nil; variants = []; selectedVariant = nil; qualityLabel = ""
+        status = "待机"; isLoading = false
+    }
+    func setMuted(_ muted: Bool) { player.isMuted = muted }
+}
+
+/// AVPlayerLayer 视图：智能宽高比（脚本 smartAspectMode：比例接近时填充，否则完整显示）
+struct PlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    let videoSize: CGSize
+    let smartAspect: Bool
+    func makeUIView(context: Context) -> PlayerUIView { PlayerUIView(player: player) }
+    func updateUIView(_ view: PlayerUIView, context: Context) {
+        view.player = player
+        view.smartAspect = smartAspect
+        view.videoSize = videoSize
+        view.updateGravity()
+    }
+}
+final class PlayerUIView: UIView {
+    var player: AVPlayer? { didSet { playerLayer.player = player } }
+    var smartAspect = true
+    var videoSize: CGSize = .zero
+    override static var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    init(player: AVPlayer) {
+        super.init(frame: .zero)
+        self.player = player
+        playerLayer.player = player
+        backgroundColor = .black
+        updateGravity()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func layoutSubviews() { super.layoutSubviews(); updateGravity() }
+    func updateGravity() {
+        guard smartAspect, videoSize.width > 0, videoSize.height > 0, bounds.width > 0, bounds.height > 0 else {
+            playerLayer.videoGravity = .resizeAspect
+            return
+        }
+        let videoAspect = videoSize.width / videoSize.height
+        let cellAspect = bounds.width / bounds.height
+        // 与脚本一致的近似策略：宽高比接近（对数差 < 0.35）时填充铺满，否则完整显示
+        playerLayer.videoGravity = abs(log(videoAspect / cellAspect)) < 0.35 ? .resizeAspectFill : .resizeAspect
+    }
+}
