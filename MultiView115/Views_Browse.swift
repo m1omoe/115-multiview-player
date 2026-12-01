@@ -76,6 +76,7 @@ struct BrowseView: View {
             .task { await reload() }
         }
     }
+    @MainActor
     private func reload() async {
         loading = true; errorText = ""; videos = []; folders = []; total = 0
         do {
@@ -95,6 +96,7 @@ struct BrowseView: View {
         } catch { errorText = error.localizedDescription }
         loading = false
     }
+    @MainActor
     private func loadMore() async {
         loading = true
         do {

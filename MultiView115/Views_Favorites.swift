@@ -125,6 +125,7 @@ struct FavoritesView: View {
             } label: { Image(systemName: "ellipsis.circle") }
         }
     }
+    @MainActor
     private func recycle(_ pref: VideoPreference) async {
         guard let snap = pref.snapshot, let item = snap.toVideoItem(pickcode: pref.pickcode) else {
             statusText = "缺少文件信息，无法删除"; return

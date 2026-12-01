@@ -58,6 +58,7 @@ struct LoginSheet: View {
             }
         }
     }
+    @MainActor
     private func finish() async {
         checking = true; errorText = ""
         let cookies = await WebLoginView.harvestCookies()

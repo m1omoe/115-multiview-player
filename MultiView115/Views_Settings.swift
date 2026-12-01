@@ -82,6 +82,7 @@ struct SettingsView: View {
         let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         return BackupDocument(data: (try? enc.encode(backup)) ?? Data())
     }
+    @MainActor
     private func doImport(replace: Bool) {
         guard let backup = pendingImport else { return }
         let round = store.importBackup(backup, replace: replace)
