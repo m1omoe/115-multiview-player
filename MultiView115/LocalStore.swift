@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// 按账号隔离的本地数据（对应脚本 IndexedDB 偏好库），存为 Application Support 下 JSON。
 final class LocalStore: ObservableObject {
