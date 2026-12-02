@@ -63,7 +63,9 @@ final class CookieVault: ObservableObject {
     private func persist() {
         if let data = try? JSONEncoder().encode(cookies) { UserDefaults.standard.set(data, forKey: key) }
     }
-    static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    // 115 支付宝小程序（alipaymini）UA：iPhone Safari 基串 + AlipayClient/10.5.0 AlipayMiniProgram/1.0，
+    // 与扫码登录 app=alipaymini 配套的 UA 口径（开源 115 工具 subtitle-finder 的 QR_USER_AGENTS[alipaymini]）。
+    static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1 AlipayClient/10.5.0 AlipayMiniProgram/1.0"
 }
 
 /// 115 接口客户端：与脚本 N115DataAdapter 同源同参数。
