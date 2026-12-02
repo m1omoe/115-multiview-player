@@ -236,13 +236,33 @@ struct CellView: View {
             Image(systemName: "ellipsis.circle.fill").font(.body).foregroundColor(.white).shadow(radius: 2)
         }
     }
-    @ViewBuilder
     private var qualityMenu: some View {
-        if !cell.variants.isEmpty {
-            Menu("画质") {
+        Menu("画质") {
+            Button("原画（直链）" + (cell.isOriginal ? " ✓" : "")) { selectOriginal() }
+            if !cell.variants.isEmpty {
+                Divider()
                 ForEach(cell.variants) { v in
-                    Button(v.label + (v == cell.selectedVariant ? " ✓" : "")) { cell.switchQuality(v) }
+                    Button(v.label + (!cell.isOriginal && v == cell.selectedVariant ? " ✓" : "")) { cell.switchQuality(v) }
                 }
+            }
+        }
+    }
+    /// 选原画：仅 AVPlayer 可播格式走下载直链；mkv 等不支持格式提示并保持转码流（回落）
+    private func selectOriginal() {
+        guard let item = cell.item else { return }
+        let ext = (item.name as NSString).pathExtension.lowercased()
+        guard API115.originalPlayableExt.contains(ext) else {
+            app.message = "\(ext.isEmpty ? "该文件" : ext.uppercased() + " 格式")无法直链播原画（AVPlayer 不支持），已回落转码流"
+            return
+        }
+        Task {
+            cell.isLoading = true
+            defer { cell.isLoading = false }
+            do {
+                let dl = try await API115.shared.fetchDownloadURL(pickcode: item.pickcode)
+                cell.playOriginal(url: dl.url, headers: dl.headers)
+            } catch {
+                app.message = (error as? LocalizedError)?.errorDescription ?? "原画直链获取失败，已回落转码流"
             }
         }
     }

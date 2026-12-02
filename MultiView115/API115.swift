@@ -343,4 +343,264 @@ final class API115 {
         if let best = under.max(by: { $0.height < $1.height }) { return best }
         return variants.min(by: { $0.height < $1.height })
     }
+
+    // MARK: 原画直链（proapi downurl + m115 加解密，移植自 SheltonZhu/115driver，AList 115 驱动同源实现）
+    /// AVPlayer（AVFoundation）可直接播放的原文件格式；其余格式选原画时回落 m3u8 转码流
+    static let originalPlayableExt: Set<String> = ["mp4", "m4v", "mov", "3gp"]
+    struct DownloadLink { var url: URL; var headers: [String: String] }
+    func fetchDownloadURL(pickcode: String) async throws -> DownloadLink {
+        guard !pickcode.isEmpty else { throw APIError.api("该条目缺少 pickcode，无法取原画直链") }
+        let key = M115.generateKey()
+        let payload = try JSONSerialization.data(withJSONObject: ["pickcode": pickcode])
+        let encoded = M115.encode(payload, key: key)
+        let t = Int(Date().timeIntervalSince1970)
+        let u = URL(string: "https://proapi.115.com/app/chrome/downurl?t=\(t)")!
+        let body = ("data=" + M115.formEscape(encoded)).data(using: .utf8)
+        let resp = try await fetchJSON(makeRequest(url: u, method: "POST", body: body))
+        guard let dataStr = resp["data"] as? String, !dataStr.isEmpty else {
+            throw APIError.api("115 未返回直链数据")
+        }
+        let plain = try M115.decode(dataStr, key: key)
+        guard let obj = try? JSONSerialization.jsonObject(with: plain),
+              let dict = obj as? [String: Any],
+              let first = dict.values.first as? [String: Any],
+              let urlDict = first["url"] as? [String: Any],
+              let urlStr = urlDict["url"] as? String,
+              let dl = URL(string: urlStr) else {
+            throw APIError.badData("直链数据解析失败")
+        }
+        // 直链与取链时的 UA/Cookie 绑定（AList 驱动同样把 Cookie 回填到下载头）
+        let headers: [String: String] = [
+            "Referer": "https://115.com/",
+            "User-Agent": CookieVault.userAgent,
+            "Cookie": CookieVault.shared.headerValue
+        ]
+        return DownloadLink(url: dl, headers: headers)
+    }
+}
+
+/// 115 m115 加解密：随机 16B 密钥 + 双层 XOR 变换 + RSA-1024（e=65537）分块，逐行对应 115driver 的 pkg/crypto/m115。
+enum M115 {
+    private static let modulusHex = "8686980c0f5a24c4b9d43020cd2c22703ff3f450756529058b1cf88f09b86021"
+        + "36477198a6e2683149659bd122c33592fdb5ad47944ad1ea4d36c6b172aad633"
+        + "8c3bb6ac6227502d010993ac967d1aef00f0c8e038de2e4d3bc2ec368af2e9f1"
+        + "0a6f1eda4f7262f136420c07c331b871bf139f74f3010e3c4fe57df3afb71683"
+    private static let keyLength = 128
+    private static let xorKeySeed: [UInt8] = [
+        0xf0, 0xe5, 0x69, 0xae, 0xbf, 0xdc, 0xbf, 0x8a, 0x1a, 0x45, 0xe8, 0xbe, 0x7d, 0xa6, 0x73, 0xb8,
+        0xde, 0x8f, 0xe7, 0xc4, 0x45, 0xda, 0x86, 0xc4, 0x9b, 0x64, 0x8b, 0x14, 0x6a, 0xb4, 0xf1, 0xaa,
+        0x38, 0x01, 0x35, 0x9e, 0x26, 0x69, 0x2c, 0x86, 0x00, 0x6b, 0x4f, 0xa5, 0x36, 0x34, 0x62, 0xa6,
+        0x2a, 0x96, 0x68, 0x18, 0xf2, 0x4a, 0xfd, 0xbd, 0x6b, 0x97, 0x8f, 0x4d, 0x8f, 0x89, 0x13, 0xb7,
+        0x6c, 0x8e, 0x93, 0xed, 0x0e, 0x0d, 0x48, 0x3e, 0xd7, 0x2f, 0x88, 0xd8, 0xfe, 0xfe, 0x7e, 0x86,
+        0x50, 0x95, 0x4f, 0xd1, 0xeb, 0x83, 0x26, 0x34, 0xdb, 0x66, 0x7b, 0x9c, 0x7e, 0x9d, 0x7a, 0x81,
+        0x32, 0xea, 0xb6, 0x33, 0xde, 0x3a, 0xa9, 0x59, 0x34, 0x66, 0x3b, 0xaa, 0xba, 0x81, 0x60, 0x48,
+        0xb9, 0xd5, 0x81, 0x9c, 0xf8, 0x6c, 0x84, 0x77, 0xff, 0x54, 0x78, 0x26, 0x5f, 0xbe, 0xe8, 0x1e,
+        0x36, 0x9f, 0x34, 0x80, 0x5c, 0x45, 0x2c, 0x9b, 0x76, 0xd5, 0x1b, 0x8f, 0xcc, 0xc3, 0xb8, 0xf5
+    ]
+    private static let xorClientKey: [UInt8] = [0x78, 0x06, 0xad, 0x4c, 0x33, 0x86, 0x5d, 0x18, 0x4c, 0x01, 0x3f, 0x46]
+
+    static func generateKey() -> [UInt8] {
+        (0..<16).map { _ in UInt8.random(in: 0...255) }
+    }
+    static func formEscape(_ s: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
+    }
+    private static func xorDeriveKey(seed: [UInt8], size: Int) -> [UInt8] {
+        var key = [UInt8](repeating: 0, count: size)
+        for i in 0..<size {
+            key[i] = (seed[i] &+ xorKeySeed[size * i]) ^ xorKeySeed[size * (size - i - 1)]
+        }
+        return key
+    }
+    private static func xorTransform(_ data: inout [UInt8], key: [UInt8]) {
+        let mod = data.count % 4
+        if mod > 0 { for i in 0..<mod { data[i] ^= key[i % key.count] } }
+        for i in mod..<data.count { data[i] ^= key[(i - mod) % key.count] }
+    }
+    static func encode(_ input: Data, key: [UInt8]) -> String {
+        var buf: [UInt8] = key + [UInt8](input)
+        var tail = Array(buf[16...])
+        xorTransform(&tail, key: xorDeriveKey(seed: key, size: 4))
+        tail.reverse()
+        xorTransform(&tail, key: xorClientKey)
+        buf = key + tail
+        return rsaEncrypt(buf).base64EncodedString()
+    }
+    static func decode(_ input: String, key: [UInt8]) throws -> Data {
+        guard let raw = Data(base64Encoded: input) else { throw APIError.badData("直链数据 base64 解码失败") }
+        let data = rsaDecrypt([UInt8](raw))
+        guard data.count > 16 else { throw APIError.badData("直链数据长度异常") }
+        var out = Array(data[16...])
+        xorTransform(&out, key: xorDeriveKey(seed: Array(data[0..<16]), size: 12))
+        out.reverse()
+        xorTransform(&out, key: xorDeriveKey(seed: key, size: 4))
+        return Data(out)
+    }
+    // MARK: RSA 原始运算（模幂，公钥指数 65537；加解密同走公钥运算，与 Go 版一致）
+    private static func rsaEncrypt(_ input: [UInt8]) -> Data {
+        var out: [UInt8] = []
+        var rest = input
+        let sliceMax = keyLength - 11
+        while !rest.isEmpty {
+            let n = min(sliceMax, rest.count)
+            let chunk = Array(rest[..<n])
+            rest = Array(rest[n...])
+            let padSize = keyLength - chunk.count - 3
+            var block = [UInt8](repeating: 0, count: keyLength)
+            block[0] = 0; block[1] = 2
+            for i in 0..<padSize { block[2 + i] = UInt8.random(in: 1...255) }
+            block[padSize + 2] = 0
+            for i in 0..<chunk.count { block[padSize + 3 + i] = chunk[i] }
+            let enc = modPow(block)
+            if enc.count < keyLength { out += [UInt8](repeating: 0, count: keyLength - enc.count) }
+            out += enc
+        }
+        return Data(out)
+    }
+    private static func rsaDecrypt(_ input: [UInt8]) -> [UInt8] {
+        var out: [UInt8] = []
+        var rest = input
+        while !rest.isEmpty {
+            let n = min(keyLength, rest.count)
+            let chunk = Array(rest[..<n])
+            rest = Array(rest[n...])
+            let plain = modPow(chunk)  // 最小长度大端字节（去前导零，与 big.Int.Bytes() 一致）
+            if let idx = plain.indices.first(where: { $0 > 0 && plain[$0] == 0 }) {
+                out += plain[(idx + 1)...]
+            }
+        }
+        return out
+    }
+    /// 返回 m^65537 mod N 的最小长度大端结果（与 big.Int.Bytes() 一致）
+    private static func modPow(_ bytes: [UInt8]) -> [UInt8] {
+        let modulus = BigU(bigEndian: hexBytes(modulusHex))
+        let base = BigU(bigEndian: bytes)
+        var result = BigU(one: true)
+        var bit = 16
+        while bit >= 0 {
+            result = BigU.mod(BigU.mul(result, result), modulus)
+            if (0x10001 >> bit) & 1 == 1 {
+                result = BigU.mod(BigU.mul(result, base), modulus)
+            }
+            bit -= 1
+        }
+        return result.bigEndianBytes()
+    }
+    private static func hexBytes(_ hex: String) -> [UInt8] {
+        var out: [UInt8] = []
+        var i = hex.startIndex
+        while i < hex.endIndex {
+            let j = hex.index(i, offsetBy: 2)
+            out.append(UInt8(hex[i..<j], radix: 16) ?? 0)
+            i = j
+        }
+        return out
+    }
+}
+
+/// 最小大数（小端 UInt32 字数组）：仅供 1024 位 RSA 模幂用
+struct BigU {
+    var w: [UInt32]
+    init(one: Bool) { w = one ? [1] : [0] }
+    init(bigEndian bytes: [UInt8]) {
+        var words: [UInt32] = []
+        var i = bytes.count
+        while i > 0 {
+            var v: UInt32 = 0
+            for k in 0..<4 {
+                v <<= 8
+                if i - 4 + k >= 0 { v |= UInt32(bytes[i - 4 + k]) }
+            }
+            words.append(v)
+            i -= 4
+        }
+        w = words.isEmpty ? [0] : words
+        trim()
+    }
+    func bigEndianBytes() -> [UInt8] {
+        var out: [UInt8] = []
+        for word in w.reversed() {
+            out.append(UInt8((word >> 24) & 0xff))
+            out.append(UInt8((word >> 16) & 0xff))
+            out.append(UInt8((word >> 8) & 0xff))
+            out.append(UInt8(word & 0xff))
+        }
+        while out.count > 1 && out[0] == 0 { out.removeFirst() }
+        return out
+    }
+    mutating func trim() { while w.count > 1 && w[w.count - 1] == 0 { w.removeLast() } }
+    static func cmp(_ a: BigU, _ b: BigU) -> Int {
+        var x = a; var y = b; x.trim(); y.trim()
+        if x.w.count != y.w.count { return x.w.count < y.w.count ? -1 : 1 }
+        var i = x.w.count - 1
+        while i >= 0 {
+            if x.w[i] != y.w[i] { return x.w[i] < y.w[i] ? -1 : 1 }
+            i -= 1
+        }
+        return 0
+    }
+    static func sub(_ a: BigU, _ b: BigU) -> BigU {
+        var r = BigU(one: false)
+        r.w = [UInt32](repeating: 0, count: a.w.count)
+        var borrow: UInt64 = 0
+        for i in 0..<a.w.count {
+            let subtrahend = (i < b.w.count ? UInt64(b.w[i]) : 0) + borrow
+            let ai = UInt64(a.w[i])
+            if ai >= subtrahend {
+                r.w[i] = UInt32(ai - subtrahend)
+                borrow = 0
+            } else {
+                r.w[i] = UInt32((UInt64(1) << 32) + ai - subtrahend)
+                borrow = 1
+            }
+        }
+        r.trim()
+        return r
+    }
+    static func mul(_ a: BigU, _ b: BigU) -> BigU {
+        var r = BigU(one: false)
+        r.w = [UInt32](repeating: 0, count: a.w.count + b.w.count)
+        for i in 0..<a.w.count {
+            var carry: UInt64 = 0
+            for j in 0..<b.w.count {
+                let cur = UInt64(r.w[i + j]) + UInt64(a.w[i]) * UInt64(b.w[j]) + carry
+                r.w[i + j] = UInt32(truncatingIfNeeded: cur)
+                carry = cur >> 32
+            }
+            var k = i + b.w.count
+            while carry > 0 && k < r.w.count {
+                let cur = UInt64(r.w[k]) + carry
+                r.w[k] = UInt32(truncatingIfNeeded: cur)
+                carry = cur >> 32
+                k += 1
+            }
+        }
+        r.trim()
+        return r
+    }
+    static func mod(_ x: BigU, _ m: BigU) -> BigU {
+        if cmp(x, m) < 0 { return x }
+        var r = BigU(one: false)
+        let bytes = x.bigEndianBytes()
+        let totalBits = bytes.count * 8
+        var i = totalBits - 1
+        while i >= 0 {
+            // r <<= 1
+            var carry: UInt32 = 0
+            for k in 0..<r.w.count {
+                let nc = r.w[k] >> 31
+                r.w[k] = (r.w[k] << 1) | carry
+                carry = nc
+            }
+            if carry > 0 { r.w.append(carry) }
+            let byte = bytes[bytes.count - 1 - i / 8]
+            if (byte >> (i % 8)) & 1 == 1 { r.w[0] |= 1 }
+            if cmp(r, m) >= 0 { r = sub(r, m) }
+            i -= 1
+        }
+        r.trim()
+        return r
+    }
 }

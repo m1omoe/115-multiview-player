@@ -14,6 +14,7 @@ final class CellController: ObservableObject, Identifiable {
     @Published var isPausedByUser = false
     @Published var variants: [API115.Variant] = []
     @Published var selectedVariant: API115.Variant? = nil
+    @Published var isOriginal: Bool = false
     @Published var qualityLabel: String = ""
     @Published var videoSize: CGSize = .zero
     var onEnded: ((CellController) -> Void)?
@@ -42,7 +43,7 @@ final class CellController: ObservableObject, Identifiable {
         status = "播放中"
     }
     func applyVariant(_ variant: API115.Variant, autoplay: Bool, gen: Int? = nil) {
-        let g = gen ?? generation
+        isOriginal = false
         selectedVariant = variant
         qualityLabel = variant.label
         let headers: [String: String] = [
@@ -50,7 +51,20 @@ final class CellController: ObservableObject, Identifiable {
             "User-Agent": CookieVault.userAgent,
             "Cookie": CookieVault.shared.headerValue
         ]
-        let asset = AVURLAsset(url: variant.url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        applyAsset(url: variant.url, headers: headers, autoplay: autoplay, gen: gen)
+    }
+    /// 原画直链播放：原文件下载直链 + 直链请求时的头（Cookie/UA 与取链时一致）
+    func playOriginal(url: URL, headers: [String: String]) {
+        generation += 1
+        isOriginal = true
+        selectedVariant = nil
+        qualityLabel = "原画"
+        applyAsset(url: url, headers: headers, autoplay: !isPausedByUser, gen: generation)
+        status = "播放中"
+    }
+    private func applyAsset(url: URL, headers: [String: String], autoplay: Bool, gen: Int? = nil) {
+        let g = gen ?? generation
+        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let pi = AVPlayerItem(asset: asset)
         pi.preferredForwardBufferDuration = 8
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
@@ -90,7 +104,7 @@ final class CellController: ObservableObject, Identifiable {
         generation += 1
         player.pause()
         player.replaceCurrentItem(with: nil)
-        item = nil; variants = []; selectedVariant = nil; qualityLabel = ""
+        item = nil; variants = []; selectedVariant = nil; isOriginal = false; qualityLabel = ""
         status = "待机"; isLoading = false
     }
     func setMuted(_ muted: Bool) { player.isMuted = muted }
