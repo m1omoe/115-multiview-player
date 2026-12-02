@@ -1,10 +1,12 @@
 import SwiftUI
 import WebKit
+import CoreImage
+
+// MARK: - WebView（仅 911 人机验证用）
 
 struct WebLoginView: UIViewRepresentable {
     static let homeURL = URL(string: "https://115.com/")!
-    // 桌面 Safari UA：115 对移动 UA 会跳 w.115.com 移动宣传站（siteh5）且白屏，
-    // 桌面版首页才带官方登录框（账号/扫码），Cookie 同样落在持久化 DataStore。
+    // 桌面 Safari UA：115 对移动 UA 会跳 w.115.com 移动宣传站（siteh5）且白屏。
     static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
     var url: URL = WebLoginView.homeURL
     @Binding var webView: WKWebView?
@@ -18,8 +20,8 @@ struct WebLoginView: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()  // 持久化登录态
         // 115 桌面页自带 viewport 是 user-scalable=no + 无 width，桌面宽版式在手机上
-        // 右侧被挤出屏幕、登录按钮点不到且不能缩放。注入脚本改成固定桌面布局宽
-        // 1280（整页自动缩到屏幕宽）并允许双指缩放。
+        // 右侧被挤出屏幕且不能缩放。注入脚本改成固定桌面布局宽 1280
+        // （整页自动缩到屏幕宽）并允许双指缩放。
         let viewportScript = WKUserScript(source: """
             (function() {
               var m = document.querySelector('meta[name="viewport"]');
@@ -83,7 +85,220 @@ struct WebLoginView: UIViewRepresentable {
     }
 }
 
-/// 登录页：内嵌115官方网页登录，完成后取 Cookie 校验账号。绝不接触用户密码。
+// MARK: - 扫码登录（照 SheltonZhu/115driver 的 qrcode 流程移植）
+
+struct QRSession {
+    var uid: String
+    var time: Int64
+    var sign: String
+    var content: String  // 二维码原始内容，本地 CoreImage 生成二维码图
+}
+
+/// 115 扫码登录接口：qrcodeapi 取 token/轮询状态，passportapi 交换 Cookie。
+/// app 参数用 115driver QRCodeLogin 的默认 LoginAppWeb = "web"，
+/// 拿到的就是网页端 Cookie（UID/CID/SEID/KID），可直接调 webapi 与 downurl。
+enum QRLoginAPI {
+    static let ua = "Mozilla/5.0 115Browser/27.0.5.7"  // 115driver 的 UA115Browser
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 25
+        cfg.httpShouldSetCookies = false
+        return URLSession(configuration: cfg)
+    }()
+
+    private static func getJSON(_ url: URL) async throws -> [String: Any] {
+        var r = URLRequest(url: url)
+        r.setValue(ua, forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await session.data(for: r)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw APIError.http(http.statusCode)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data),
+              let dict = obj as? [String: Any] else { throw APIError.badData("扫码接口返回的不是有效 JSON") }
+        if let state = dict["state"] as? Int, state != 1 {
+            throw APIError.api((dict["message"] as? String) ?? "扫码接口返回 state=\(state)")
+        }
+        return dict
+    }
+
+    static func fetchToken() async throws -> QRSession {
+        let dict = try await getJSON(URL(string: "https://qrcodeapi.115.com/api/1.0/web/1.0/token")!)
+        guard let d = dict["data"] as? [String: Any],
+              let uid = d["uid"] as? String,
+              let sign = d["sign"] as? String,
+              let content = d["qrcode"] as? String else { throw APIError.badData("二维码 token 缺字段") }
+        let time = (d["time"] as? NSNumber)?.int64Value ?? 0
+        return QRSession(uid: uid, time: time, sign: sign, content: content)
+    }
+
+    /// status: 0 等待扫码 / 1 已扫码 / 2 已确认 / -1 已过期 / -2 已取消
+    static func fetchStatus(_ s: QRSession) async throws -> Int {
+        var comps = URLComponents(string: "https://qrcodeapi.115.com/get/status/")!
+        comps.queryItems = [
+            URLQueryItem(name: "uid", value: s.uid),
+            URLQueryItem(name: "time", value: String(s.time)),
+            URLQueryItem(name: "sign", value: s.sign),
+            URLQueryItem(name: "_", value: String(Int(Date().timeIntervalSince1970)))
+        ]
+        let dict = try await getJSON(comps.url!)
+        guard let d = dict["data"] as? [String: Any],
+              let status = (d["status"] as? NSNumber)?.intValue else { throw APIError.badData("扫码状态缺字段") }
+        return status
+    }
+
+    /// 状态 2 后交换登录：POST passportapi .../web/1.0/login/qrcode，form account=uid&app=web
+    /// 返回 data.cookie 里的 UID/CID/SEID/KID，组装成 .115.com 的 HTTPCookie。
+    static func exchangeCookies(_ s: QRSession) async throws -> [HTTPCookie] {
+        var r = URLRequest(url: URL(string: "https://passportapi.115.com/app/1.0/web/1.0/login/qrcode")!)
+        r.httpMethod = "POST"
+        r.setValue(ua, forHTTPHeaderField: "User-Agent")
+        r.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        r.httpBody = "account=\(s.uid)&app=web".data(using: .utf8)
+        let (data, resp) = try await session.data(for: r)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw APIError.http(http.statusCode)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data),
+              let dict = obj as? [String: Any] else { throw APIError.badData("登录交换返回的不是有效 JSON") }
+        if let state = dict["state"] as? Int, state != 1 {
+            throw APIError.api((dict["message"] as? String) ?? "登录交换返回 state=\(state)")
+        }
+        guard let d = dict["data"] as? [String: Any],
+              let cred = d["cookie"] as? [String: Any] else { throw APIError.badData("登录交换没返回 cookie") }
+        var cookies: [HTTPCookie] = []
+        for name in ["UID", "CID", "SEID", "KID"] {
+            guard let v = cred[name] as? String, !v.isEmpty else { continue }
+            let props: [HTTPCookiePropertyKey: Any] = [
+                .name: name, .value: v, .domain: ".115.com", .path: "/"
+            ]
+            if let c = HTTPCookie(properties: props) { cookies.append(c) }
+        }
+        guard cookies.contains(where: { $0.name == "CID" }) && cookies.contains(where: { $0.name == "SEID" }) else {
+            throw APIError.badData("登录交换返回的 cookie 不完整")
+        }
+        return cookies
+    }
+
+    static func qrImage(from string: String, size: CGFloat = 260) -> UIImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(string.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scale = size / output.extent.width
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cg = CIContext().createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+/// 扫码登录页：显示二维码 + 状态文字，轮询节奏照 115driver CLI（3 秒一轮、5 分钟超时）。
+struct QRCodeLoginView: View {
+    @EnvironmentObject var app: AppState
+    var onSuccess: () -> Void
+    @State private var qrUIImage: UIImage? = nil
+    @State private var statusText = "正在获取二维码…"
+    @State private var finished = false
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Spacer()
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.white)
+                    .frame(width: 280, height: 280)
+                    .shadow(radius: 4)
+                if let img = qrUIImage {
+                    Image(uiImage: img)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 260, height: 260)
+                } else {
+                    ProgressView()
+                }
+            }
+            Text(statusText)
+                .font(.body)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal)
+            Text("用「115生活」App 扫上面的二维码，并在 App 里确认登录")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal)
+            Spacer()
+        }
+        .task { await run() }
+    }
+
+    @MainActor
+    private func run() async {
+        // 取 token
+        let session: QRSession
+        do {
+            session = try await QRLoginAPI.fetchToken()
+        } catch {
+            statusText = "二维码获取失败：\(error.localizedDescription)（点右上角刷新重试）"
+            return
+        }
+        qrUIImage = QRLoginAPI.qrImage(from: session.content)
+        statusText = "等待扫码…"
+        // 轮询：3 秒一轮，最长 5 分钟（115driver CLI 口径）
+        let deadline = Date().addingTimeInterval(5 * 60)
+        while !Task.isCancelled && Date() < deadline && !finished {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if Task.isCancelled || finished { return }
+            let status: Int
+            do {
+                status = try await QRLoginAPI.fetchStatus(session)
+            } catch {
+                continue  // 单次轮询失败不中断，等下一轮
+            }
+            switch status {
+            case 0:
+                statusText = "等待扫码…"
+            case 1:
+                statusText = "已扫码，请在115 App里确认登录"
+            case 2:
+                await exchange(session)
+                return
+            case -1:
+                statusText = "二维码已过期，点右上角刷新重新获取"
+                return
+            case -2:
+                statusText = "已在115 App里取消，点右上角刷新重新获取"
+                return
+            default:
+                break
+            }
+        }
+        if !finished && !Task.isCancelled {
+            statusText = "二维码已过期，点右上角刷新重新获取"
+        }
+    }
+
+    @MainActor
+    private func exchange(_ session: QRSession) async {
+        statusText = "已确认，正在登录…"
+        do {
+            let cookies = try await QRLoginAPI.exchangeCookies(session)
+            CookieVault.shared.replaceAll(cookies)
+            await app.checkLogin()
+            if app.isLoggedIn {
+                finished = true
+                statusText = "登录成功"
+                onSuccess()
+            } else {
+                statusText = "登录校验未通过，点右上角刷新重试"
+            }
+        } catch {
+            statusText = "登录失败：\(error.localizedDescription)（点右上角刷新重试）"
+        }
+    }
+}
+
+// MARK: - 登录 Sheet（默认扫码；isVerification 时走 WebView 验证）
+
+/// 登录页：默认二维码接口登录（不碰密码）；911 验证时才用内嵌网页过验证。
 struct LoginSheet: View {
     @EnvironmentObject var app: AppState
     @Environment(\.dismiss) var dismiss
@@ -93,44 +308,31 @@ struct LoginSheet: View {
     @State private var loadError: String? = nil
     @State private var checking = false
     @State private var errorText = ""
+    @State private var qrSessionKey = UUID()
     var isVerification: Bool = false
     var onDone: (() async -> Void)? = nil
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                ZStack {
-                    WebLoginView(webView: $webView, progress: $loadProgress, isLoading: $isLoading, loadError: $loadError)
-                    if let loadError = loadError {
-                        VStack(spacing: 12) {
-                            Text(loadError)
-                                .foregroundColor(.red)
-                                .font(.footnote)
-                                .multilineTextAlignment(.center)
-                            Button("重试") { retryLoad() }
-                                .buttonStyle(.borderedProminent)
-                        }
-                        .padding()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(UIColor.systemBackground))
-                    }
-                }
-                .overlay(alignment: .top) {
-                    if isLoading && loadError == nil {
-                        ProgressView(value: loadProgress)
-                            .progressViewStyle(.linear)
-                    }
+                if isVerification {
+                    verificationBody
+                } else {
+                    QRCodeLoginView { dismiss() }
+                        .id(qrSessionKey)
                 }
                 if !errorText.isEmpty {
                     Text(errorText).foregroundColor(.red).font(.footnote).padding(8)
                 }
-                Button {
-                    Task { await finish() }
-                } label: {
-                    if checking { ProgressView() } else { Text(isVerification ? "已完成验证，继续" : "已完成登录").bold() }
+                if isVerification {
+                    Button {
+                        Task { await finish() }
+                    } label: {
+                        if checking { ProgressView() } else { Text("已完成验证，继续").bold() }
+                    }
+                    .frame(maxWidth: .infinity).padding()
+                    .background(Color.accentColor).foregroundColor(.white)
                 }
-                .frame(maxWidth: .infinity).padding()
-                .background(Color.accentColor).foregroundColor(.white)
             }
             .navigationTitle(isVerification ? "完成115验证" : "登录115网盘")
             .navigationBarTitleDisplayMode(.inline)
@@ -139,11 +341,40 @@ struct LoginSheet: View {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button("刷新") { webView?.reload() }
+                    Button("刷新") {
+                        if isVerification { webView?.reload() }
+                        else { qrSessionKey = UUID() }
+                    }
                 }
             }
         }
     }
+
+    private var verificationBody: some View {
+        ZStack {
+            WebLoginView(webView: $webView, progress: $loadProgress, isLoading: $isLoading, loadError: $loadError)
+            if let loadError = loadError {
+                VStack(spacing: 12) {
+                    Text(loadError)
+                        .foregroundColor(.red)
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                    Button("重试") { retryLoad() }
+                        .buttonStyle(.borderedProminent)
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(UIColor.systemBackground))
+            }
+        }
+        .overlay(alignment: .top) {
+            if isLoading && loadError == nil {
+                ProgressView(value: loadProgress)
+                    .progressViewStyle(.linear)
+            }
+        }
+    }
+
     private func retryLoad() {
         loadError = nil
         isLoading = true
@@ -156,15 +387,8 @@ struct LoginSheet: View {
         checking = true; errorText = ""
         let cookies = await WebLoginView.harvestCookies()
         CookieVault.shared.save(from: cookies)
-        if isVerification {
-            checking = false
-            dismiss()
-            if let onDone = onDone { await onDone() }
-            return
-        }
-        await app.checkLogin()
         checking = false
-        if app.isLoggedIn { dismiss() }
-        else { errorText = "还没识别到登录态，请先在网页里完成登录（扫码/账号/短信均可），再点下方按钮" }
+        dismiss()
+        if let onDone = onDone { await onDone() }
     }
 }
