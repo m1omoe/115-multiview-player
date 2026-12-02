@@ -198,52 +198,8 @@ struct CellView: View {
     }
     @ViewBuilder
     private var bottomArea: some View {
-        if let item = cell.item, showControls {
-            controlBar(item)
-        } else if cell.item == nil {
+        if cell.item == nil {
             emptyState
-        }
-    }
-    private func controlBar(_ item: VideoItem) -> some View {
-        HStack(spacing: 10) {
-            ctrl(cell.isLocked ? "lock.fill" : "lock.open", active: cell.isLocked) { cell.isLocked.toggle() }
-            ctrl(isAudioSource ? "speaker.wave.2.fill" : "speaker.slash", active: isAudioSource) { app.setAudioSource(cell.index); app.updateAudio() }
-            ctrl("heart.fill", active: pref?.favorite == true) { store.setLikeDislike(item: item, mark: "like") }
-            ctrl("hand.thumbsdown.fill", active: pref?.disliked == true) { store.setLikeDislike(item: item, mark: "dislike") }
-            ctrl("eye.slash.fill", active: pref?.excluded == true) {
-                let nowExcluded = !(pref?.excluded ?? false)
-                store.setMark(pickcode: item.pickcode, snapshot: item.snapshot(), excluded: nowExcluded)
-                if nowExcluded { Task { await app.replaceCell(cell) } }
-            }
-            ctrl("arrow.clockwise") { Task { await app.replaceCell(cell) } }
-            moreMenu
-        }
-        .padding(.horizontal, 6).padding(.vertical, 3)
-        .background(Color.black.opacity(0.45))
-    }
-    private var moreMenu: some View {
-        Menu {
-            Button("同目录连播") { Task { await app.enterSameFolder(from: cell) } }
-            Button("加入收藏夹…") { showFolderPicker = true }
-            Button(cell.isPausedByUser ? "播放" : "暂停") { cell.togglePlay() }
-            Button("从头播放") { cell.restart() }
-            qualityMenu
-            Button(app.focusIndex == cell.index ? "退出放大" : "放大") {
-                app.focusIndex = app.focusIndex == cell.index ? nil : cell.index
-                app.updateAudio()
-            }
-        } label: {
-            Image(systemName: "ellipsis.circle.fill").font(.body).foregroundColor(.white).shadow(radius: 2)
-        }
-    }
-    @ViewBuilder
-    private var qualityMenu: some View {
-        if !cell.variants.isEmpty {
-            Menu("画质") {
-                ForEach(cell.variants) { v in
-                    Button(v.label + (v == cell.selectedVariant ? " ✓" : "")) { cell.switchQuality(v) }
-                }
-            }
         }
     }
     private var emptyState: some View {
