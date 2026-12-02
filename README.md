@@ -10,3 +10,4 @@
 构建：GitHub Actions（macos-15）出未签名 IPA，Bundle ID `app.cyan4457.coral6346`，最低 iOS 17，显示名「115多画面」。
 
 <!-- Actions 第14次运行（a949157）被取消、无编译结论；本次提交仅重触发，代码未改。 -->
+<!-- 重触发2：第15次运行因 GitHub macOS arm64 容量不足未抢到 Runner（job not acquired），代码未改。 -->
