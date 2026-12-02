@@ -166,58 +166,7 @@ struct CellView: View {
         if let f = app.focusIndex { return f == cell.index }
         return cell.index == 0
     }
-    var body: some View {
-        ZStack {
-            Color.black
-            PlayerLayerView(player: cell.player, videoSize: cell.videoSize, smartAspect: app.settings.smartAspectMode)
-            if cell.isLoading { ProgressView().tint(.white) }
-            VStack {
-                topBar
-                Spacer()
-                bottomArea
-            }.padding(4)
-        }
-        .clipped()
-        .onTapGesture { showControls.toggle() }
-        .sheet(isPresented: $showFolderPicker) {
-            if let item = cell.item { AddToFolderSheet(item: item) }
-        }
-    }
-    private var topBar: some View {
-        HStack(alignment: .top, spacing: 4) {
-            Text(cell.item?.name ?? cell.status)
-                .font(.caption2).foregroundColor(.white).lineLimit(2)
-                .shadow(radius: 2)
-            Spacer()
-            if !cell.qualityLabel.isEmpty {
-                Text(cell.qualityLabel).font(.caption2).bold().foregroundColor(.white)
-                    .padding(.horizontal, 4).background(Color.black.opacity(0.5)).clipShape(RoundedRectangle(cornerRadius: 3))
-            }
-            if cell.isLocked { Image(systemName: "lock.fill").font(.caption2).foregroundColor(.yellow) }
-        }
-    }
-    @ViewBuilder
-    private var bottomArea: some View {
-        if cell.item == nil {
-            emptyState
-        }
-    }
-    private var emptyState: some View {
-        VStack(spacing: 4) {
-            Button("随机一个") { Task { await app.replaceCell(cell) } }
-                .font(.caption).foregroundColor(.white)
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(Color.white.opacity(0.25)).clipShape(Capsule())
-            Text(cell.status).font(.caption2).foregroundColor(.white.opacity(0.7)).lineLimit(2).padding(.horizontal, 6)
-        }
-    }
-    private func ctrl(_ icon: String, active: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon).font(.body)
-                .foregroundColor(active ? .yellow : .white)
-                .shadow(radius: 2)
-        }
-    }
+    var body: some View { Color.black }
 }
 
 struct AddToFolderSheet: View {
