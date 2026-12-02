@@ -159,21 +159,184 @@ struct CellView: View {
     @State private var showControls = true
     @State private var showFolderPicker = false
 
-    private var pref: VideoPreference? { cell.item.map { store.preference($0.pickcode) } }
+    private var pref: VideoPreference? { cell.item.flatMap { store.preference($0.pickcode) } }
     private var isAudioSource: Bool {
         let s = app.settings
         if s.audioSourceIndex >= 0 { return s.audioSourceIndex == cell.index }
         if let f = app.focusIndex { return f == cell.index }
         return cell.index == 0
     }
-    var body: some View { Color.black }
+    var body: some View {
+        ZStack {
+            Color.black
+            PlayerLayerView(player: cell.player, videoSize: cell.videoSize, smartAspect: app.settings.smartAspectMode)
+            if cell.isLoading { ProgressView().tint(.white) }
+            VStack {
+                topBar
+                Spacer()
+                bottomArea
+            }.padding(4)
+        }
+        .clipped()
+        .onTapGesture { showControls.toggle() }
+        .sheet(isPresented: $showFolderPicker) {
+            if let item = cell.item { AddToFolderSheet(item: item) }
+        }
+    }
+    private var topBar: some View {
+        HStack(alignment: .top, spacing: 4) {
+            Text(cell.item?.name ?? cell.status)
+                .font(.caption2).foregroundColor(.white).lineLimit(2)
+                .shadow(radius: 2)
+            Spacer()
+            if !cell.qualityLabel.isEmpty {
+                Text(cell.qualityLabel).font(.caption2).bold().foregroundColor(.white)
+                    .padding(.horizontal, 4).background(Color.black.opacity(0.5)).clipShape(RoundedRectangle(cornerRadius: 3))
+            }
+            if cell.isLocked { Image(systemName: "lock.fill").font(.caption2).foregroundColor(.yellow) }
+        }
+    }
+    @ViewBuilder
+    private var bottomArea: some View {
+        if let item = cell.item, showControls {
+            controlBar(item)
+        } else if cell.item == nil {
+            emptyState
+        }
+    }
+    private func controlBar(_ item: VideoItem) -> some View {
+        HStack(spacing: 10) {
+            ctrl(cell.isLocked ? "lock.fill" : "lock.open", active: cell.isLocked) { cell.isLocked.toggle() }
+            ctrl(isAudioSource ? "speaker.wave.2.fill" : "speaker.slash", active: isAudioSource) { app.setAudioSource(cell.index); app.updateAudio() }
+            ctrl("heart.fill", active: pref?.favorite == true) { store.setLikeDislike(item: item, mark: "like") }
+            ctrl("hand.thumbsdown.fill", active: pref?.disliked == true) { store.setLikeDislike(item: item, mark: "dislike") }
+            ctrl("eye.slash.fill", active: pref?.excluded == true) {
+                let nowExcluded = !(pref?.excluded ?? false)
+                store.setMark(pickcode: item.pickcode, snapshot: item.snapshot(), excluded: nowExcluded)
+                if nowExcluded { Task { await app.replaceCell(cell) } }
+            }
+            ctrl("arrow.clockwise") { Task { await app.replaceCell(cell) } }
+            moreMenu
+        }
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .background(Color.black.opacity(0.45))
+    }
+    private var moreMenu: some View {
+        Menu {
+            Button("同目录连播") { Task { await app.enterSameFolder(from: cell) } }
+            Button("加入收藏夹…") { showFolderPicker = true }
+            Button(cell.isPausedByUser ? "播放" : "暂停") { cell.togglePlay() }
+            Button("从头播放") { cell.restart() }
+            qualityMenu
+            Button(app.focusIndex == cell.index ? "退出放大" : "放大") {
+                app.focusIndex = app.focusIndex == cell.index ? nil : cell.index
+                app.updateAudio()
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle.fill").font(.body).foregroundColor(.white).shadow(radius: 2)
+        }
+    }
+    @ViewBuilder
+    private var qualityMenu: some View {
+        if !cell.variants.isEmpty {
+            Menu("画质") {
+                ForEach(cell.variants) { v in
+                    Button(v.label + (v == cell.selectedVariant ? " ✓" : "")) { cell.switchQuality(v) }
+                }
+            }
+        }
+    }
+    private var emptyState: some View {
+        VStack(spacing: 4) {
+            Button("随机一个") { Task { await app.replaceCell(cell) } }
+                .font(.caption).foregroundColor(.white)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Color.white.opacity(0.25)).clipShape(Capsule())
+            Text(cell.status).font(.caption2).foregroundColor(.white.opacity(0.7)).lineLimit(2).padding(.horizontal, 6)
+        }
+    }
+    private func ctrl(_ icon: String, active: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.body)
+                .foregroundColor(active ? .yellow : .white)
+                .shadow(radius: 2)
+        }
+    }
 }
 
 struct AddToFolderSheet: View {
     let item: VideoItem
-    var body: some View { Text("folder-stub") }
+    @EnvironmentObject var store: LocalStore
+    @Environment(\.dismiss) var dismiss
+    var body: some View {
+        NavigationStack {
+            List(store.sortedFolders()) { folder in
+                Button(folder.name) {
+                    store.addToFolder(folderId: folder.folderId, pickcode: item.pickcode, snapshot: item.snapshot())
+                    store.save()
+                    dismiss()
+                }
+            }
+            .navigationTitle("加入收藏夹")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+        }
+    }
 }
 
 struct LayoutSettingsView: View {
-    var body: some View { Text("layout-stub") }
+    @EnvironmentObject var app: AppState
+    @Environment(\.dismiss) var dismiss
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("布局模式") {
+                    Picker("模式", selection: Binding(
+                        get: { app.settings.layoutMode },
+                        set: { m in app.updateSettings { $0.layoutMode = m } }
+                    )) {
+                        ForEach(LayoutMode.allCases, id: \.self) { m in Text(m.label).tag(m) }
+                    }.pickerStyle(.segmented)
+                    if app.settings.layoutMode == .grid {
+                        Picker("格数", selection: Binding(
+                            get: { app.settings.layoutCount },
+                            set: { v in app.updateSettings { $0.layoutCount = v } }
+                        )) {
+                            ForEach([2, 4, 6, 9, 12], id: \.self) { n in Text("\(n)格").tag(n) }
+                        }.pickerStyle(.segmented)
+                    }
+                    if app.settings.layoutMode == .mainDual {
+                        Stepper("小窗数量：\(app.settings.dualSmallCount)", value: Binding(
+                            get: { app.settings.dualSmallCount },
+                            set: { v in app.updateSettings { $0.dualSmallCount = v } }
+                        ), in: 1...7)
+                    }
+                }
+                Section("播放") {
+                    Picker("播完行为", selection: Binding(
+                        get: { app.settings.videoEndMode },
+                        set: { v in app.updateSettings { $0.videoEndMode = v } }
+                    )) {
+                        Text("循环本条").tag("loop")
+                        Text("自动换下一个").tag("next")
+                    }.pickerStyle(.segmented)
+                    Toggle("智能宽高比（接近时铺满）", isOn: Binding(
+                        get: { app.settings.smartAspectMode },
+                        set: { v in app.updateSettings { $0.smartAspectMode = v } }
+                    ))
+                    Picker("声音来源", selection: Binding(
+                        get: { app.settings.audioSourceIndex },
+                        set: { v in app.updateSettings { $0.audioSourceIndex = v }; app.updateAudio() }
+                    )) {
+                        Text("跟随焦点/第一格").tag(-1)
+                        ForEach(0..<app.settings.cellCount, id: \.self) { i in Text("第\(i + 1)格").tag(i) }
+                    }
+                }
+                Section {
+                    Button("重置本轮去重记录") { app.resetRound() }
+                } footer: { Text("重置后，随机探索会重新允许本轮已播过的视频入选。") }
+            }
+            .navigationTitle("布局与播放")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+    }
 }
