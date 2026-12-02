@@ -6,8 +6,7 @@ import CoreImage
 
 struct WebLoginView: UIViewRepresentable {
     static let homeURL = URL(string: "https://115.com/")!
-    // 桌面 Safari UA：115 对移动 UA 会跳 w.115.com 移动宣传站（siteh5）且白屏。
-    static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    // UA 与全 App 统一为 115 支付宝小程序（alipaymini）UA（CookieVault.userAgent），不留桌面/网页端身份。
     var url: URL = WebLoginView.homeURL
     @Binding var webView: WKWebView?
     @Binding var progress: Double
@@ -19,8 +18,8 @@ struct WebLoginView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()  // 持久化登录态
-        // 115 桌面页自带 viewport 是 user-scalable=no + 无 width，桌面宽版式在手机上
-        // 右侧被挤出屏幕且不能缩放。注入脚本改成固定桌面布局宽 1280
+        // 115 页面自带 viewport 可能是 user-scalable=no + 无 width，宽版式在手机上
+        // 右侧会被挤出屏幕且不能缩放。注入脚本改成固定布局宽 1280
         // （整页自动缩到屏幕宽）并允许双指缩放。
         let viewportScript = WKUserScript(source: """
             (function() {
@@ -31,7 +30,7 @@ struct WebLoginView: UIViewRepresentable {
             """, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
         cfg.userContentController.addUserScript(viewportScript)
         let wv = WKWebView(frame: .zero, configuration: cfg)
-        wv.customUserAgent = WebLoginView.desktopUserAgent
+        wv.customUserAgent = CookieVault.userAgent
         wv.navigationDelegate = context.coordinator
         context.coordinator.observeProgress(of: wv)
         DispatchQueue.main.async { webView = wv }
@@ -95,10 +94,14 @@ struct QRSession {
 }
 
 /// 115 扫码登录接口：qrcodeapi 取 token/轮询状态，passportapi 交换 Cookie。
-/// app 参数用 115driver QRCodeLogin 的默认 LoginAppWeb = "web"，
-/// 拿到的就是网页端 Cookie（UID/CID/SEID/KID），可直接调 webapi 与 downurl。
+/// 登录通道用 alipaymini（115生活_支付宝小程序，ssoent=R2）：115driver 的
+/// LoginAppAlipayMini = "alipaymini"，p115client 的 p115qrcode 默认 app 也是 alipaymini。
+/// token 接口路径段恒为 web（115driver ApiQrcodeToken 常量与 p115qrcode 的 qrcode_token
+/// 都写死，与目标 app 无关），app 在交换步绑定。
 enum QRLoginAPI {
-    static let ua = "Mozilla/5.0 115Browser/27.0.5.7"  // 115driver 的 UA115Browser
+    // UA 与全 App 统一：115driver 的扫码三步都走客户端级单一 UA（NewRequest 继承客户端头），
+    // 本 App 的客户端级 UA 就是 CookieVault.userAgent（支付宝小程序 UA）。
+    static let ua = CookieVault.userAgent
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 25
@@ -146,14 +149,16 @@ enum QRLoginAPI {
         return status
     }
 
-    /// 状态 2 后交换登录：POST passportapi .../web/1.0/login/qrcode，form account=uid&app=web
+    /// 状态 2 后交换登录：POST passportapi .../alipaymini/1.0/login/qrcode，form account=uid&app=alipaymini
+    /// （115driver QRCodeLoginWithApp：URL 用 ApiQrcodeLoginWithApp 把 app 拼进路径段，form 同带 app；
+    /// p115qrcode 的 qrcode_result 同为 /app/1.0/{app}/1.0/login/qrcode/ 路径口径。）
     /// 返回 data.cookie 里的 UID/CID/SEID/KID，组装成 .115.com 的 HTTPCookie。
     static func exchangeCookies(_ s: QRSession) async throws -> [HTTPCookie] {
-        var r = URLRequest(url: URL(string: "https://passportapi.115.com/app/1.0/web/1.0/login/qrcode")!)
+        var r = URLRequest(url: URL(string: "https://passportapi.115.com/app/1.0/alipaymini/1.0/login/qrcode")!)
         r.httpMethod = "POST"
         r.setValue(ua, forHTTPHeaderField: "User-Agent")
         r.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        r.httpBody = "account=\(s.uid)&app=web".data(using: .utf8)
+        r.httpBody = "account=\(s.uid)&app=alipaymini".data(using: .utf8)
         let (data, resp) = try await session.data(for: r)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw APIError.http(http.statusCode)
