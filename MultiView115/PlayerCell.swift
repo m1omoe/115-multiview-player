@@ -123,7 +123,10 @@ final class CellController: NSObject, ObservableObject, Identifiable, AVPictureI
     func setupPip(layer: AVPlayerLayer) {
         guard pipController == nil else { return }
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        // 二分第31次：暂不建控制器，隔离 init(playerLayer:)/delegate 赋值
+        // 二分第32次：建控制器但暂不设 delegate，隔离 init(playerLayer:) 与 delegate 赋值
+        let ctrl = AVPictureInPictureController(playerLayer: layer)
+        pipController = ctrl
+        refreshPipPossible()
     }
     /// isPipPossible 不走 KVO：在建控制器时与播放项 ready 时各刷新一次（applyAsset 的状态观察里调用）
     func refreshPipPossible() {
