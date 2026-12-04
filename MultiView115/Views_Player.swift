@@ -157,7 +157,7 @@ struct CellView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var store: LocalStore
     @State private var showControls = false
-    @State private var hideTask: Task<Void, Never>? = nil
+    @State private var hideWorkItem: DispatchWorkItem? = nil
     @State private var showFolderPicker = false
 
     private var pref: VideoPreference? { cell.item.flatMap { store.preference($0.pickcode) } }
@@ -219,18 +219,18 @@ struct CellView: View {
         scheduleAutoHide()
     }
     private func hideControls() {
-        hideTask?.cancel()
-        hideTask = nil
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
         showControls = false
     }
     private func scheduleAutoHide() {
-        hideTask?.cancel()
-        hideTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard !Task.isCancelled else { return }
+        hideWorkItem?.cancel()
+        let work = DispatchWorkItem {
             // 暂停状态下不自动隐藏；到点仍在播才收起
             if !cell.isPausedByUser { showControls = false }
         }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
     }
     private func controlBar(_ item: VideoItem) -> some View {
         HStack(spacing: 10) {
