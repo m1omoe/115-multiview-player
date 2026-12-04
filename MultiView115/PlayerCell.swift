@@ -130,17 +130,7 @@ final class CellController: ObservableObject, Identifiable {
         let ctrl = AVPictureInPictureController(playerLayer: layer)
         pipController = ctrl
         ctrl.canStartPictureInPictureAutomaticallyFromInline = pipAutoStartDesired
-        // KVO 盯可用/活跃状态刷新按钮（不用 delegate）：possible 变 true 的时机不固定，靠观察比定点刷新可靠
-        pipPossibleObserver = ctrl.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] c, _ in
-            DispatchQueue.main.async { self?.isPipPossible = c.isPictureInPicturePossible }
-        }
-        pipActiveObserver = ctrl.observe(\.isPictureInPictureActive, options: [.new]) { [weak self] c, _ in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
-                self.isPipActive = c.isPictureInPictureActive
-                if !c.isPictureInPictureActive, CellController.pipOwner === self { CellController.pipOwner = nil }
-            }
-        }
+        // 二分隔离中：KVO 观察块暂摘（#35 失败先怀疑此处），其余 PiP 逻辑保持
         refreshPipState()
     }
     /// 设置本格是否为自动画中画目标：上滑回主屏/切到其他 App 时目标格自动弹画中画（系统「自动开启画中画」开时生效）
