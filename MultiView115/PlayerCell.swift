@@ -132,19 +132,8 @@ final class CellController: NSObject, ObservableObject, Identifiable, AVPictureI
     func refreshPipPossible() {
         isPipPossible = pipController?.isPictureInPicturePossible ?? false
     }
-    func togglePip() {
-        guard let ctrl = pipController else { return }
-        if ctrl.isPictureInPictureActive { ctrl.stopPictureInPicture() } else { startPip() }
-    }
-    func startPip() {
-        guard let ctrl = pipController, ctrl.isPictureInPicturePossible else { return }
-        // 同一时间只允许一个 PiP：先停掉其他格子的
-        if let owner = CellController.pipOwner, owner !== self {
-            owner.pipController?.stopPictureInPicture()
-        }
-        CellController.pipOwner = self
-        ctrl.startPictureInPicture()
-    }
+    func togglePip() {}
+    func startPip() {}
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         isPipActive = true
         CellController.pipOwner = self
