@@ -127,7 +127,7 @@ final class CellController: ObservableObject, Identifiable {
     func setupPip(layer: AVPlayerLayer) {
         guard pipController == nil else { return }
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        let ctrl = AVPictureInPictureController(playerLayer: layer)
+        guard let ctrl = AVPictureInPictureController(playerLayer: layer) else { return }
         pipController = ctrl
         PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: pipAutoStartDesired)   // ObjC 实现，理由见 PipAutoStart.h
         refreshPipState()
