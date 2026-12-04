@@ -129,14 +129,13 @@ final class CellController: ObservableObject, Identifiable {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
         let ctrl = AVPictureInPictureController(playerLayer: layer)
         pipController = ctrl
-        // 自动启动标记走 KVC 写：直接写 canStartPictureInPictureAutomaticallyFromInline 属性会让构建 exit 65（#39 二分实证，与 delegate 属性写同类），KVC 运行时派发绕过
-        ctrl.setValue(pipAutoStartDesired, forKey: "canStartPictureInPictureAutomaticallyFromInline")
+        applyPipAutoStart(ctrl, pipAutoStartDesired)   // 写隔离在 PipAutoStart.swift，理由见该文件
         refreshPipState()
     }
     /// 设置本格是否为自动画中画目标：上滑回主屏/切到其他 App 时目标格自动弹画中画（系统「自动开启画中画」开时生效）
     func setPipAutoStart(_ enabled: Bool) {
         pipAutoStartDesired = enabled
-        pipController?.setValue(enabled, forKey: "canStartPictureInPictureAutomaticallyFromInline")  // KVC 写，理由见 setupPip
+        if let ctrl = pipController { applyPipAutoStart(ctrl, enabled) }
     }
     /// 当前是否真在播放（自动 PiP 目标兜底挑选时用）
     var isPlayingNow: Bool { player.timeControlStatus == .playing }
