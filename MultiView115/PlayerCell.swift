@@ -129,13 +129,13 @@ final class CellController: ObservableObject, Identifiable {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
         let ctrl = AVPictureInPictureController(playerLayer: layer)
         pipController = ctrl
-        ctrl.applyPipAutoStart(pipAutoStartDesired)   // extension 方法，隔离在 PipAutoStart.swift，理由见该文件
+        PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: pipAutoStartDesired)   // ObjC 实现，理由见 PipAutoStart.h
         refreshPipState()
     }
     /// 设置本格是否为自动画中画目标：上滑回主屏/切到其他 App 时目标格自动弹画中画（系统「自动开启画中画」开时生效）
     func setPipAutoStart(_ enabled: Bool) {
         pipAutoStartDesired = enabled
-        pipController?.applyPipAutoStart(enabled)
+        if let ctrl = pipController { PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: enabled) }
     }
     /// 当前是否真在播放（自动 PiP 目标兜底挑选时用）
     var isPlayingNow: Bool { player.timeControlStatus == .playing }
