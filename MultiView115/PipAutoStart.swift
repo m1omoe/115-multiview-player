@@ -4,5 +4,7 @@ import AVKit
 /// 写属性的代码放进 PlayerCell.swift 会让 Actions 构建 exit 65（v1.1.0 的 delegate 属性写、
 /// v1.1.1 的 canStart 属性直写与 KVC 写均二分实证，机理无日志不可考），隔离到本文件规避。
 func applyPipAutoStart(_ ctrl: AVPictureInPictureController, _ enabled: Bool) {
-    ctrl.canStartPictureInPictureAutomaticallyFromInline = enabled
+    // 二分第42次：函数体暂空（调用点保留），验证失败是否只由那一行属性写引起
+    _ = ctrl
+    _ = enabled
 }
