@@ -26,6 +26,10 @@ final class CellController: ObservableObject, Identifiable {
     private var sizeObserver: NSKeyValueObservation?
     private var generation = 0
     private var pipController: AVPictureInPictureController?
+    private var pipPossibleObserver: NSKeyValueObservation?
+    private var pipActiveObserver: NSKeyValueObservation?
+    /// 本格是否为自动画中画目标（由 AppState 按出声格→主格规则维护，全局只给一格开）
+    private var pipAutoStartDesired = false
     /// 全局同一时间只允许一个 PiP：记录当前持有 PiP 的格子（弱引用）
     private static weak var pipOwner: CellController?
 
@@ -36,6 +40,7 @@ final class CellController: ObservableObject, Identifiable {
     deinit {
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         statusObserver?.invalidate(); sizeObserver?.invalidate()
+        pipPossibleObserver?.invalidate(); pipActiveObserver?.invalidate()
     }
     var isMain: Bool = false  // 由会话按布局设置
 
@@ -124,8 +129,27 @@ final class CellController: ObservableObject, Identifiable {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
         let ctrl = AVPictureInPictureController(playerLayer: layer)
         pipController = ctrl
+        ctrl.canStartPictureInPictureAutomaticallyFromInline = pipAutoStartDesired
+        // KVO 盯可用/活跃状态刷新按钮（不用 delegate）：possible 变 true 的时机不固定，靠观察比定点刷新可靠
+        pipPossibleObserver = ctrl.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] c, _ in
+            DispatchQueue.main.async { self?.isPipPossible = c.isPictureInPicturePossible }
+        }
+        pipActiveObserver = ctrl.observe(\.isPictureInPictureActive, options: [.new]) { [weak self] c, _ in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.isPipActive = c.isPictureInPictureActive
+                if !c.isPictureInPictureActive, CellController.pipOwner === self { CellController.pipOwner = nil }
+            }
+        }
         refreshPipState()
     }
+    /// 设置本格是否为自动画中画目标：上滑回主屏/切到其他 App 时目标格自动弹画中画（系统「自动开启画中画」开时生效）
+    func setPipAutoStart(_ enabled: Bool) {
+        pipAutoStartDesired = enabled
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = enabled
+    }
+    /// 当前是否真在播放（自动 PiP 目标兜底挑选时用）
+    var isPlayingNow: Bool { player.timeControlStatus == .playing }
     /// 刷新 PiP 可用/活跃状态（读控制器实际值；setupPip、每条新流就绪、格子重新出现时调用）
     func refreshPipState() {
         isPipPossible = pipController?.isPictureInPicturePossible ?? false

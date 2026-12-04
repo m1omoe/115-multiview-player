@@ -83,6 +83,20 @@ final class AppState: ObservableObject {
             audioIdx = f
         } else { audioIdx = 0 }
         for (i, cell) in visibleCells.enumerated() { cell.setMuted(i != audioIdx) }
+        updatePipAutoTarget(audioIdx: audioIdx)
+    }
+    /// 自动画中画只给一格开：优先出声格（有内容时），否则主格中正在播的格，再否则任意正在播的格；
+    /// 焦点/出声/布局/加载变化都走 updateAudio，这里随之迁移
+    private func updatePipAutoTarget(audioIdx: Int) {
+        var target: Int? = nil
+        if visibleCells.indices.contains(audioIdx), visibleCells[audioIdx].item != nil {
+            target = audioIdx
+        } else if let i = visibleCells.firstIndex(where: { $0.isMain && $0.item != nil && $0.isPlayingNow }) {
+            target = i
+        } else if let i = visibleCells.firstIndex(where: { $0.item != nil && $0.isPlayingNow }) {
+            target = i
+        }
+        for (i, cell) in visibleCells.enumerated() { cell.setPipAutoStart(i == target) }
     }
     func setAudioSource(_ index: Int) {
         updateSettings { $0.audioSourceIndex = ($0.audioSourceIndex == index) ? -1 : index }
