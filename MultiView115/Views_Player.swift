@@ -20,9 +20,16 @@ struct PlayerView: View {
                     Button { showExplore = true } label: { Label("随机探索", systemImage: "shuffle") }
                     Spacer()
                     Button {
+                        Task { await app.swapAll() }
+                    } label: {
+                        Label("换一批", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(app.busy)
+                    Spacer()
+                    Button {
                         Task { await app.startExplore() }
                     } label: {
-                        if app.busy { ProgressView() } else { Label("换一批", systemImage: "arrow.triangle.2.circlepath") }
+                        if app.busy { ProgressView() } else { Label("新一轮", systemImage: "arrow.clockwise") }
                     }
                     .disabled(app.busy)
                     Spacer()

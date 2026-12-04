@@ -21,6 +21,10 @@ final class AppState: ObservableObject {
 
     var usedPickcodes: Set<String> = []
     var failedPickcodes: Set<String> = []
+    /// 本轮候选池（脚本 session.availableItems）：新一轮时抽样建池，换一批/换一个优先消费池
+    var roundPool: [VideoItem] = []
+    /// 本轮建池总量（状态行「剩余X/池Y」的 Y）
+    var roundPoolTotal = 0
     private var countCache: [String: Int] = [:]
     private var pendingRetry: (() async -> Void)?
 
@@ -106,14 +110,14 @@ final class AppState: ObservableObject {
     }
 
     // MARK: 随机引擎（对应脚本随机探索：随机 offset 取样 + 本地筛选重试）
-    private func sampleOne(filters: ExploreFilters) async throws -> VideoItem? {
+    private func sampleOne(filters: ExploreFilters, excluding: Set<String> = []) async throws -> VideoItem? {
         let terms = filters.includeTerms
         for _ in 0..<40 {
             let item: VideoItem?
             if let sf = sameFolder {
                 item = try await sampleFrom(cid: sf.cid, recursive: false, filters: filters, terms: terms)
             } else if filters.favoritesOnly {
-                return sampleFromFavorites(filters: filters)
+                return sampleFromFavorites(filters: filters, excluding: excluding)
             } else if filters.sourceMode == "folders" {
                 guard let folder = filters.folders.randomElement() else { return nil }
                 item = try await sampleFrom(cid: folder.cid, recursive: folder.recursive, filters: filters, terms: terms)
@@ -122,7 +126,7 @@ final class AppState: ObservableObject {
             }
             guard let it = item else { continue }
             let pc = it.pickcode.lowercased()
-            guard !pc.isEmpty, !usedPickcodes.contains(pc), !failedPickcodes.contains(pc) else { continue }
+            guard !pc.isEmpty, !usedPickcodes.contains(pc), !failedPickcodes.contains(pc), !excluding.contains(pc) else { continue }
             guard !store.excludedPickcodes.contains(pc), !store.dislikedPickcodes.contains(pc) else { continue }
             if filters.favoritesOnly && !store.favoritePickcodes.contains(pc) { continue }
             guard filters.passesLocal(it) else { continue }
@@ -130,11 +134,11 @@ final class AppState: ObservableObject {
         }
         return nil
     }
-    private func sampleFromFavorites(filters: ExploreFilters) -> VideoItem? {
+    private func sampleFromFavorites(filters: ExploreFilters, excluding: Set<String> = []) -> VideoItem? {
         let favs = store.data.preferences.values.filter { $0.favorite }
         let candidates = favs.shuffled()
         for pref in candidates {
-            guard !usedPickcodes.contains(pref.pickcode), !failedPickcodes.contains(pref.pickcode) else { continue }
+            guard !usedPickcodes.contains(pref.pickcode), !failedPickcodes.contains(pref.pickcode), !excluding.contains(pref.pickcode.lowercased()) else { continue }
             guard let snap = pref.snapshot, let item = snap.toVideoItem(pickcode: pref.pickcode) else { continue }
             if filters.passesLocal(item) { return item }
         }
@@ -188,38 +192,110 @@ final class AppState: ObservableObject {
         cell.isLoading = false
     }
 
-    /// 开始/换一批：replaceCount=0 换全部未锁定格，否则换前 N 个未锁定格
+    /// 建池：多次抽样去重攒出本轮候选池。目标量够装填+换几批即可（格数的 3 倍、至少 12），不狂发请求；
+    /// 锁定格当前在播的条目不入池（脚本同口径）
+    private func buildPool(filters: ExploreFilters) async throws {
+        let target = max(settings.cellCount * 3, 12)
+        var seen = Set<String>()
+        for cell in visibleCells where cell.isLocked {
+            if let pc = cell.item?.pickcode.lowercased() { seen.insert(pc) }
+        }
+        var nilStreak = 0
+        while roundPool.count < target && nilStreak < 2 {
+            if let item = try await sampleOne(filters: filters, excluding: seen) {
+                seen.insert(item.pickcode.lowercased())
+                roundPool.append(item)
+                nilStreak = 0
+            } else { nilStreak += 1 }
+        }
+        roundPool.shuffle()
+        roundPoolTotal = roundPool.count
+    }
+    /// 从池头取一条：跳过建池后状态已变化的（已播/已失败/新被排除或不喜欢）
+    private func popPool() -> VideoItem? {
+        while let item = roundPool.first {
+            roundPool.removeFirst()
+            let pc = item.pickcode.lowercased()
+            if usedPickcodes.contains(pc) || failedPickcodes.contains(pc) || store.excludedPickcodes.contains(pc) || store.dislikedPickcodes.contains(pc) { continue }
+            return item
+        }
+        return nil
+    }
+    private func refreshRoundStatus() {
+        if roundNumber > 0 { message = "第 \(roundNumber) 轮 · 剩余 \(roundPool.count)/池 \(roundPoolTotal)" }
+    }
+
+    /// 新一轮（脚本 newRoundButton）：清本轮跳过集与已播记录、roundNumber+1、重新抽取建池，再装填未锁定格
+    /// （replaceCount=0 装全部未锁定格，否则装前 N 格，其余留池）
     func startExplore() async {
         if let err = settings.filters.validationError() { message = err; return }
         busy = true
         defer { busy = false }
         roundNumber += 1
+        failedPickcodes = []
+        usedPickcodes = []
+        roundPool = []
+        roundPoolTotal = 0
         let filters = settings.filters
+        do {
+            try await buildPool(filters: filters)
+        } catch let e as APIError where e.isVerification {
+            pendingRetry = { [weak self] in await self?.startExplore() }
+            showVerification = true
+            return
+        } catch {
+            message = "读取失败：\(error.localizedDescription)"
+            return
+        }
         let targets = visibleCells.filter { !$0.isLocked }
         let limited: [CellController]
         if filters.replaceCount > 0 { limited = Array(targets.prefix(filters.replaceCount)) } else { limited = targets }
         for cell in limited {
-            do {
-                if let item = try await sampleOne(filters: filters) {
-                    await loadCell(cell, with: item)
-                } else {
-                    cell.status = "没有符合筛选的候选，请放宽筛选"
-                }
-            } catch let e as APIError where e.isVerification {
-                pendingRetry = { [weak self] in await self?.startExplore() }
-                showVerification = true
-                return
-            } catch {
-                cell.status = "读取失败：\(error.localizedDescription)"
+            if let item = popPool() {
+                await loadCell(cell, with: item)
+            } else {
+                cell.status = "本轮没有更多可用候选，请开启新一轮"
             }
         }
         if filters.sourceMode == "folders" {
             for f in filters.folders { store.recordRecent(cid: f.cid, name: f.name, path: f.path, recursive: f.recursive) }
         }
-        message = "第 \(roundNumber) 轮 · 已装填 \(limited.count) 格"
+        refreshRoundStatus()
+    }
+    /// 换一批（脚本 swapAllButton）：只消费本轮候选池换未锁定格（空窗优先），不发新抽取；池空给脚本同款提示
+    func swapAll() async {
+        if roundNumber == 0 { await startExplore(); return }   // 还没开过轮：等同新一轮
+        if let err = settings.filters.validationError() { message = err; return }
+        busy = true
+        defer { busy = false }
+        let targets = visibleCells.filter { !$0.isLocked }
+        let limited: [CellController]
+        if settings.filters.replaceCount > 0 { limited = Array(targets.prefix(settings.filters.replaceCount)) } else { limited = targets }
+        guard !limited.isEmpty else { message = "当前布局没有可换片的未锁定窗口"; return }
+        let ordered = limited.filter { $0.item == nil } + limited.filter { $0.item != nil }
+        var replaced = 0
+        for cell in ordered {
+            if let item = popPool() {
+                await loadCell(cell, with: item)
+                replaced += 1
+            } else if cell.item == nil {
+                cell.status = "本轮没有更多可用候选，请开启新一轮"
+            }
+        }
+        if replaced == 0 && roundPool.isEmpty {
+            message = "本轮没有更多可用候选，请开启新一轮"
+        } else {
+            refreshRoundStatus()
+        }
     }
     func replaceCell(_ cell: CellController) async {
         guard !cell.isLocked else { return }
+        // 优先消费本轮候选池；池空才现抽（脚本是回源补池，我们以单条现抽兜底，格子不空转）
+        if let item = popPool() {
+            await loadCell(cell, with: item)
+            refreshRoundStatus()
+            return
+        }
         do {
             if let item = try await sampleOne(filters: settings.filters) {
                 await loadCell(cell, with: item)
@@ -292,7 +368,7 @@ final class AppState: ObservableObject {
         }
     }
     func resetRound() {
-        usedPickcodes = []; failedPickcodes = []; roundNumber = 0; countCache.removeAll()
+        usedPickcodes = []; failedPickcodes = []; roundNumber = 0; roundPool = []; roundPoolTotal = 0; countCache.removeAll()
     }
 }
 
