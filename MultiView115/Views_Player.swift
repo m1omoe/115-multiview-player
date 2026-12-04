@@ -156,7 +156,8 @@ struct CellView: View {
     @ObservedObject var cell: CellController
     @EnvironmentObject var app: AppState
     @EnvironmentObject var store: LocalStore
-    @State private var showControls = true
+    @State private var showControls = false
+    @State private var hideTask: Task<Void, Never>? = nil
     @State private var showFolderPicker = false
 
     private var pref: VideoPreference? { cell.item.flatMap { store.preference($0.pickcode) } }
@@ -169,16 +170,19 @@ struct CellView: View {
     var body: some View {
         ZStack {
             Color.black
-            PlayerLayerView(player: cell.player, videoSize: cell.videoSize, smartAspect: app.settings.smartAspectMode)
+            PlayerLayerView(player: cell.player, videoSize: cell.videoSize, smartAspect: app.settings.smartAspectMode,
+                            onLayer: { layer in cell.setupPip(layer: layer) })
             if cell.isLoading { ProgressView().tint(.white) }
             VStack {
                 topBar
+                    .opacity(showControls ? 1 : 0)
+                    .allowsHitTesting(showControls)
                 Spacer()
                 bottomArea
             }.padding(4)
         }
         .clipped()
-        .onTapGesture { showControls.toggle() }
+        .onTapGesture { toggleControls() }
         .sheet(isPresented: $showFolderPicker) {
             if let item = cell.item { AddToFolderSheet(item: item) }
         }
@@ -198,10 +202,34 @@ struct CellView: View {
     }
     @ViewBuilder
     private var bottomArea: some View {
-        if let item = cell.item, showControls {
+        if let item = cell.item {
             controlBar(item)
+                .opacity(showControls ? 1 : 0)
+                .allowsHitTesting(showControls)
         } else if cell.item == nil {
             emptyState
+        }
+    }
+    // MARK: 菜单显隐（默认隐藏，点画面呼出，播放中 3.5 秒无操作自动隐藏；暂停时不自动隐藏）
+    private func toggleControls() {
+        if showControls { hideControls() } else { revealControls() }
+    }
+    private func revealControls() {
+        showControls = true
+        scheduleAutoHide()
+    }
+    private func hideControls() {
+        hideTask?.cancel()
+        hideTask = nil
+        showControls = false
+    }
+    private func scheduleAutoHide() {
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            // 暂停状态下不自动隐藏；到点仍在播才收起
+            if !cell.isPausedByUser { showControls = false }
         }
     }
     private func controlBar(_ item: VideoItem) -> some View {
@@ -216,10 +244,15 @@ struct CellView: View {
                 if nowExcluded { Task { await app.replaceCell(cell) } }
             }
             ctrl("arrow.clockwise") { Task { await app.replaceCell(cell) } }
+            ctrl(cell.isPipActive ? "pip.exit" : "pip.enter", active: cell.isPipActive) { cell.togglePip() }
+                .disabled(!cell.isPipPossible && !cell.isPipActive)
+                .opacity(!cell.isPipPossible && !cell.isPipActive ? 0.35 : 1)
             moreMenu
         }
         .padding(.horizontal, 6).padding(.vertical, 3)
         .background(Color.black.opacity(0.45))
+        // 操作条内任意点按都重置自动隐藏计时（与按钮自身动作并行，不拦截）
+        .simultaneousGesture(TapGesture().onEnded { if showControls { scheduleAutoHide() } })
     }
     private var moreMenu: some View {
         Menu {

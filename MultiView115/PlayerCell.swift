@@ -3,7 +3,7 @@ import AVKit
 import AVFoundation
 
 /// 单格播放器：一个 AVPlayer 播 HLS（AVURLAsset 带 Cookie/Referer 头，VideoToolbox 硬解）。
-final class CellController: ObservableObject, Identifiable {
+final class CellController: NSObject, ObservableObject, Identifiable, AVPictureInPictureControllerDelegate {
     let index: Int
     var id: Int { index }
     let player = AVPlayer()
@@ -17,20 +17,28 @@ final class CellController: ObservableObject, Identifiable {
     @Published var isOriginal: Bool = false
     @Published var qualityLabel: String = ""
     @Published var videoSize: CGSize = .zero
+    @Published var isPipPossible = false
+    @Published var isPipActive = false
     var onEnded: ((CellController) -> Void)?
     var onFailed: ((CellController, String) -> Void)?
     private var endObserver: NSObjectProtocol?
     private var statusObserver: NSKeyValueObservation?
     private var sizeObserver: NSKeyValueObservation?
     private var generation = 0
+    private var pipController: AVPictureInPictureController?
+    private var pipPossibleObserver: NSKeyValueObservation?
+    /// 全局同一时间只允许一个 PiP：记录当前持有 PiP 的格子（弱引用）
+    private static weak var pipOwner: CellController?
 
     init(index: Int) {
         self.index = index
+        super.init()
         player.actionAtItemEnd = .pause
     }
     deinit {
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         statusObserver?.invalidate(); sizeObserver?.invalidate()
+        pipPossibleObserver?.invalidate()
     }
     var isMain: Bool = false  // 由会话按布局设置
 
@@ -101,6 +109,7 @@ final class CellController: ObservableObject, Identifiable {
     }
     func restart() { player.seek(to: .zero); player.play(); isPausedByUser = false }
     func stop() {
+        if pipController?.isPictureInPictureActive == true { pipController?.stopPictureInPicture() }
         generation += 1
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -108,6 +117,45 @@ final class CellController: ObservableObject, Identifiable {
         status = "待机"; isLoading = false
     }
     func setMuted(_ muted: Bool) { player.isMuted = muted }
+
+    // MARK: 画中画（AVPictureInPictureController 绑定本格的 AVPlayerLayer）
+    /// PlayerLayerView 拿到本格的 AVPlayerLayer 后调用；只建一次控制器
+    func setupPip(layer: AVPlayerLayer) {
+        guard pipController == nil else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        let ctrl = AVPictureInPictureController(playerLayer: layer)
+        ctrl.delegate = self
+        pipController = ctrl
+        pipPossibleObserver = ctrl.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] c, _ in
+            DispatchQueue.main.async { self?.isPipPossible = c.isPictureInPicturePossible }
+        }
+    }
+    func togglePip() {
+        guard let ctrl = pipController else { return }
+        if ctrl.isPictureInPictureActive { ctrl.stopPictureInPicture() } else { startPip() }
+    }
+    func startPip() {
+        guard let ctrl = pipController, ctrl.isPictureInPicturePossible else { return }
+        // 同一时间只允许一个 PiP：先停掉其他格子的
+        if let owner = CellController.pipOwner, owner !== self {
+            owner.pipController?.stopPictureInPicture()
+        }
+        CellController.pipOwner = self
+        ctrl.startPictureInPicture()
+    }
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        isPipActive = true
+        CellController.pipOwner = self
+    }
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        isPipActive = false
+        if CellController.pipOwner === self { CellController.pipOwner = nil }
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        // 启动失败只复位状态，不影响格内正常播放
+        isPipActive = false
+        if CellController.pipOwner === self { CellController.pipOwner = nil }
+    }
 }
 
 /// AVPlayerLayer 视图：智能宽高比（脚本 smartAspectMode：比例接近时填充，否则完整显示）
@@ -115,12 +163,19 @@ struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     let videoSize: CGSize
     let smartAspect: Bool
-    func makeUIView(context: Context) -> PlayerUIView { PlayerUIView(player: player) }
+    /// 把本格的 AVPlayerLayer 交出去（供 PiP 控制器绑定）；层实例稳定，重复回调无副作用
+    var onLayer: ((AVPlayerLayer) -> Void)? = nil
+    func makeUIView(context: Context) -> PlayerUIView {
+        let v = PlayerUIView(player: player)
+        onLayer?(v.playerLayer)
+        return v
+    }
     func updateUIView(_ view: PlayerUIView, context: Context) {
         view.player = player
         view.smartAspect = smartAspect
         view.videoSize = videoSize
         view.updateGravity()
+        onLayer?(view.playerLayer)
     }
 }
 final class PlayerUIView: UIView {
