@@ -84,6 +84,8 @@ final class CellController: NSObject, ObservableObject, Identifiable, AVPictureI
             if item.status == .failed {
                 let msg = item.error?.localizedDescription ?? "播放失败"
                 DispatchQueue.main.async { self.onFailed?(self, msg) }
+            } else if item.status == .readyToPlay {
+                DispatchQueue.main.async { self.refreshPipPossible() }
             }
         }
         sizeObserver?.invalidate()
@@ -116,9 +118,33 @@ final class CellController: NSObject, ObservableObject, Identifiable, AVPictureI
     }
     func setMuted(_ muted: Bool) { player.isMuted = muted }
 
-    // MARK: 画中画（二分第28次：delegate/状态联动已恢复，setupPip 函数体暂空，验证控制器创建+KVO 是否为失败源）
-    func setupPip(layer: AVPlayerLayer) {}
-    func togglePip() {}
+    // MARK: 画中画（AVPictureInPictureController 绑定本格的 AVPlayerLayer）
+    /// PlayerLayerView 拿到本格的 AVPlayerLayer 后调用；只建一次控制器
+    func setupPip(layer: AVPlayerLayer) {
+        guard pipController == nil else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        let ctrl = AVPictureInPictureController(playerLayer: layer)
+        ctrl.delegate = self
+        pipController = ctrl
+        refreshPipPossible()
+    }
+    /// isPipPossible 不走 KVO：在建控制器时与播放项 ready 时各刷新一次（applyAsset 的状态观察里调用）
+    func refreshPipPossible() {
+        isPipPossible = pipController?.isPictureInPicturePossible ?? false
+    }
+    func togglePip() {
+        guard let ctrl = pipController else { return }
+        if ctrl.isPictureInPictureActive { ctrl.stopPictureInPicture() } else { startPip() }
+    }
+    func startPip() {
+        guard let ctrl = pipController, ctrl.isPictureInPicturePossible else { return }
+        // 同一时间只允许一个 PiP：先停掉其他格子的
+        if let owner = CellController.pipOwner, owner !== self {
+            owner.pipController?.stopPictureInPicture()
+        }
+        CellController.pipOwner = self
+        ctrl.startPictureInPicture()
+    }
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         isPipActive = true
         CellController.pipOwner = self
