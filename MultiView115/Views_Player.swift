@@ -183,6 +183,7 @@ struct CellView: View {
         }
         .clipped()
         .onTapGesture { toggleControls() }
+        .onAppear { cell.refreshPipState() }
         .sheet(isPresented: $showFolderPicker) {
             if let item = cell.item { AddToFolderSheet(item: item) }
         }

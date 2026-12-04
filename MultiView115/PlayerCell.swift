@@ -3,7 +3,7 @@ import AVKit
 import AVFoundation
 
 /// 单格播放器：一个 AVPlayer 播 HLS（AVURLAsset 带 Cookie/Referer 头，VideoToolbox 硬解）。
-final class CellController: NSObject, ObservableObject, Identifiable, AVPictureInPictureControllerDelegate {
+final class CellController: ObservableObject, Identifiable {
     let index: Int
     var id: Int { index }
     let player = AVPlayer()
@@ -31,7 +31,6 @@ final class CellController: NSObject, ObservableObject, Identifiable, AVPictureI
 
     init(index: Int) {
         self.index = index
-        super.init()
         player.actionAtItemEnd = .pause
     }
     deinit {
@@ -85,7 +84,7 @@ final class CellController: NSObject, ObservableObject, Identifiable, AVPictureI
                 let msg = item.error?.localizedDescription ?? "播放失败"
                 DispatchQueue.main.async { self.onFailed?(self, msg) }
             } else if item.status == .readyToPlay {
-                DispatchQueue.main.async { self.refreshPipPossible() }
+                DispatchQueue.main.async { self.refreshPipState() }
             }
         }
         sizeObserver?.invalidate()
@@ -109,7 +108,7 @@ final class CellController: NSObject, ObservableObject, Identifiable, AVPictureI
     }
     func restart() { player.seek(to: .zero); player.play(); isPausedByUser = false }
     func stop() {
-        if pipController?.isPictureInPictureActive == true { pipController?.stopPictureInPicture() }
+        stopPip()
         generation += 1
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -118,31 +117,39 @@ final class CellController: NSObject, ObservableObject, Identifiable, AVPictureI
     }
     func setMuted(_ muted: Bool) { player.isMuted = muted }
 
-    // MARK: 画中画（AVPictureInPictureController 绑定本格的 AVPlayerLayer）
+    // MARK: 画中画（AVPictureInPictureController 绑定本格的 AVPlayerLayer；不用 delegate，状态靠调用点与控制器实际值维护）
     /// PlayerLayerView 拿到本格的 AVPlayerLayer 后调用；只建一次控制器
     func setupPip(layer: AVPlayerLayer) {
         guard pipController == nil else { return }
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        // 二分第32次：建控制器但暂不设 delegate，隔离 init(playerLayer:) 与 delegate 赋值
         let ctrl = AVPictureInPictureController(playerLayer: layer)
         pipController = ctrl
-        refreshPipPossible()
+        refreshPipState()
     }
-    /// isPipPossible 不走 KVO：在建控制器时与播放项 ready 时各刷新一次（applyAsset 的状态观察里调用）
-    func refreshPipPossible() {
+    /// 刷新 PiP 可用/活跃状态（读控制器实际值；setupPip、每条新流就绪、格子重新出现时调用）
+    func refreshPipState() {
         isPipPossible = pipController?.isPictureInPicturePossible ?? false
+        isPipActive = pipController?.isPictureInPictureActive ?? false
+        if !isPipActive, CellController.pipOwner === self { CellController.pipOwner = nil }
     }
-    func togglePip() {}
-    func startPip() {}
-    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        isPipActive = true
+    /// 切换本格画中画：未开则开（先停掉其他格的 PiP，保证全局只有一个），已开则关
+    func togglePip() {
+        guard let ctrl = pipController else { return }
+        if ctrl.isPictureInPictureActive {
+            stopPip()
+        } else {
+            startPip()
+        }
+    }
+    func startPip() {
+        guard let ctrl = pipController, ctrl.isPictureInPicturePossible else { return }
+        if let owner = CellController.pipOwner, owner !== self { owner.stopPip() }
         CellController.pipOwner = self
+        ctrl.startPictureInPicture()
+        isPipActive = true // 先乐观标记，下一次 refreshPipState 以实际状态校正
     }
-    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        isPipActive = false
-        if CellController.pipOwner === self { CellController.pipOwner = nil }
-    }
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+    func stopPip() {
+        pipController?.stopPictureInPicture()
         isPipActive = false
         if CellController.pipOwner === self { CellController.pipOwner = nil }
     }
