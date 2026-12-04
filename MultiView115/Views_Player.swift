@@ -245,9 +245,11 @@ struct CellView: View {
                 if nowExcluded { Task { await app.replaceCell(cell) } }
             }
             ctrl("arrow.clockwise") { Task { await app.replaceCell(cell) } }
-            ctrl(cell.isPipActive ? "pip.exit" : "pip.enter", active: cell.isPipActive) { cell.togglePip() }
-                .disabled(!cell.isPipPossible && !cell.isPipActive)
-                .opacity(!cell.isPipPossible && !cell.isPipActive ? 0.35 : 1)
+            if app.settings.pipEnabled {
+                ctrl(cell.isPipActive ? "pip.exit" : "pip.enter", active: cell.isPipActive) { cell.togglePip() }
+                    .disabled(!cell.isPipPossible && !cell.isPipActive)
+                    .opacity(!cell.isPipPossible && !cell.isPipActive ? 0.35 : 1)
+            }
             moreMenu
         }
         .padding(.horizontal, 6).padding(.vertical, 3)

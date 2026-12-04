@@ -89,12 +89,14 @@ final class AppState: ObservableObject {
     /// 焦点/出声/布局/加载变化都走 updateAudio，这里随之迁移
     private func updatePipAutoTarget(audioIdx: Int) {
         var target: Int? = nil
-        if visibleCells.indices.contains(audioIdx), visibleCells[audioIdx].item != nil {
-            target = audioIdx
-        } else if let i = visibleCells.firstIndex(where: { $0.isMain && $0.item != nil && $0.isPlayingNow }) {
-            target = i
-        } else if let i = visibleCells.firstIndex(where: { $0.item != nil && $0.isPlayingNow }) {
-            target = i
+        if settings.pipEnabled {
+            if visibleCells.indices.contains(audioIdx), visibleCells[audioIdx].item != nil {
+                target = audioIdx
+            } else if let i = visibleCells.firstIndex(where: { $0.isMain && $0.item != nil && $0.isPlayingNow }) {
+                target = i
+            } else if let i = visibleCells.firstIndex(where: { $0.item != nil && $0.isPlayingNow }) {
+                target = i
+            }
         }
         for (i, cell) in visibleCells.enumerated() { cell.setPipAutoStart(i == target) }
     }

@@ -140,8 +140,25 @@ struct PlayerSettings: Codable, Equatable {
     var audioSourceIndex: Int = -1      // -1 = 跟随焦点/第一格
     var smartAspectMode: Bool = true
     var videoEndMode: String = "loop"   // loop | next
+    var pipEnabled: Bool = true         // 画中画总开关（自动+手动）
     var filters: ExploreFilters = ExploreFilters()
     var cellCount: Int { layoutMode.cellCount(gridCount: layoutCount, dualSmall: dualSmallCount) }
+}
+
+extension PlayerSettings {
+    enum CodingKeys: String, CodingKey { case layoutMode, layoutCount, dualSmallCount, audioSourceIndex, smartAspectMode, videoEndMode, pipEnabled, filters }
+    /// 自定义解码：所有字段缺键时用默认值——老版本存档/脚本备份缺新字段时不能整份解码失败（会连带丢收藏与标记）
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        layoutMode = try c.decodeIfPresent(LayoutMode.self, forKey: .layoutMode) ?? .grid
+        layoutCount = try c.decodeIfPresent(Int.self, forKey: .layoutCount) ?? 4
+        dualSmallCount = try c.decodeIfPresent(Int.self, forKey: .dualSmallCount) ?? 3
+        audioSourceIndex = try c.decodeIfPresent(Int.self, forKey: .audioSourceIndex) ?? -1
+        smartAspectMode = try c.decodeIfPresent(Bool.self, forKey: .smartAspectMode) ?? true
+        videoEndMode = try c.decodeIfPresent(String.self, forKey: .videoEndMode) ?? "loop"
+        pipEnabled = try c.decodeIfPresent(Bool.self, forKey: .pipEnabled) ?? true
+        filters = try c.decodeIfPresent(ExploreFilters.self, forKey: .filters) ?? ExploreFilters()
+    }
 }
 
 // MARK: - 本地偏好（对应脚本 IndexedDB 偏好库）
