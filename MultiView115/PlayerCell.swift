@@ -3,7 +3,7 @@ import AVKit
 import AVFoundation
 
 /// 单格播放器：一个 AVPlayer 播 HLS（AVURLAsset 带 Cookie/Referer 头，VideoToolbox 硬解）。
-final class CellController: ObservableObject, Identifiable {
+final class CellController: NSObject, ObservableObject, Identifiable, AVPictureInPictureControllerDelegate {
     let index: Int
     var id: Int { index }
     let player = AVPlayer()
@@ -25,9 +25,13 @@ final class CellController: ObservableObject, Identifiable {
     private var statusObserver: NSKeyValueObservation?
     private var sizeObserver: NSKeyValueObservation?
     private var generation = 0
+    private var pipController: AVPictureInPictureController?
+    /// 全局同一时间只允许一个 PiP：记录当前持有 PiP 的格子（弱引用）
+    private static weak var pipOwner: CellController?
 
     init(index: Int) {
         self.index = index
+        super.init()
         player.actionAtItemEnd = .pause
     }
     deinit {
@@ -103,6 +107,7 @@ final class CellController: ObservableObject, Identifiable {
     }
     func restart() { player.seek(to: .zero); player.play(); isPausedByUser = false }
     func stop() {
+        if pipController?.isPictureInPictureActive == true { pipController?.stopPictureInPicture() }
         generation += 1
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -111,9 +116,21 @@ final class CellController: ObservableObject, Identifiable {
     }
     func setMuted(_ muted: Bool) { player.isMuted = muted }
 
-    // MARK: 画中画（二分桩：定位第25/26次构建失败用，跑绿后恢复真实实现）
+    // MARK: 画中画（二分第28次：delegate/状态联动已恢复，setupPip 函数体暂空，验证控制器创建+KVO 是否为失败源）
     func setupPip(layer: AVPlayerLayer) {}
     func togglePip() {}
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        isPipActive = true
+        CellController.pipOwner = self
+    }
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        isPipActive = false
+        if CellController.pipOwner === self { CellController.pipOwner = nil }
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        isPipActive = false
+        if CellController.pipOwner === self { CellController.pipOwner = nil }
+    }
 }
 
 /// AVPlayerLayer 视图：智能宽高比（脚本 smartAspectMode：比例接近时填充，否则完整显示）
