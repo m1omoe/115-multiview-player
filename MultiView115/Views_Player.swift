@@ -10,7 +10,7 @@ struct PlayerView: View {
             GeometryReader { geo in
                 ZStack {
                     Color.black.ignoresSafeArea()
-                    CompositeLayerView() // 拼图 PiP 的样本缓冲层宿主（backing layer 化，v1.2.6）
+                    CompositeLayerView() // 拼图渲染的样本缓冲层宿主（backing layer 化，v1.2.6）
                     // v1.2.6：拼图模式下拼图表面就是网格区域的可见主表面——格子只叠覆盖层
                     //（透明底 + 点按热区/信息条/菜单）在它之上，格子画面层不渲染（player 照常播，供音频与取帧）
                     layoutContent(size: geo.size, overlayOnly: app.compositePipApplicable)
@@ -172,6 +172,9 @@ struct CellView: View {
     @State private var hideWorkItem: DispatchWorkItem? = nil
     @State private var showFolderPicker = false
 
+    /// 拼图覆盖层形态的实际生效值：画中画目标格（出声/焦点格）例外——它照常渲染自身画面层，
+    /// 其常驻单格控制器才能走与单格模式完全相同的已验证路径（v1.2.7 收尾口径）
+    private var effectiveOverlayOnly: Bool { overlayOnly && app.pipTargetIndex != cell.index }
     private var pref: VideoPreference? { cell.item.flatMap { store.preference($0.pickcode) } }
     private var isAudioSource: Bool {
         let s = app.settings
@@ -181,7 +184,7 @@ struct CellView: View {
     }
     var body: some View {
         ZStack {
-            if !overlayOnly {
+            if !effectiveOverlayOnly {
                 Color.black
                 PlayerLayerView(player: cell.player, videoSize: cell.videoSize, smartAspect: app.settings.smartAspectMode,
                                 onLayer: { layer in cell.setupPip(layer: layer) })
@@ -260,11 +263,11 @@ struct CellView: View {
             }
             ctrl("arrow.clockwise") { Task { await app.replaceCell(cell) } }
             if app.settings.pipEnabled {
-                if app.compositePipApplicable || app.compositePipActive {
-                    // 拼图模式：任意格的画中画按钮都启停拼图 PiP
-                    ctrl(app.compositePipActive ? "pip.exit" : "pip.enter", active: app.compositePipActive) { app.toggleCompositePip() }
-                        .disabled(!app.compositePipPossible && !app.compositePipActive)
-                        .opacity(!app.compositePipPossible && !app.compositePipActive ? 0.35 : 1)
+                if app.compositePipApplicable, let target = app.pipTargetCell {
+                    // 拼图模式（v1.2.7 收尾）：任意格的画中画按钮都启停目标格（出声格）的单格 PiP
+                    ctrl(target.isPipActive ? "pip.exit" : "pip.enter", active: target.isPipActive) { target.togglePip() }
+                        .disabled(!target.isPipPossible && !target.isPipActive)
+                        .opacity(!target.isPipPossible && !target.isPipActive ? 0.35 : 1)
                 } else {
                     ctrl(cell.isPipActive ? "pip.exit" : "pip.enter", active: cell.isPipActive) { cell.togglePip() }
                         .disabled(!cell.isPipPossible && !cell.isPipActive)

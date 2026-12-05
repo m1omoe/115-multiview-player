@@ -22,6 +22,8 @@ final class CellController: NSObject, ObservableObject, Identifiable {
     @Published var isPipActive = false
     var onEnded: ((CellController) -> Void)?
     var onFailed: ((CellController, String) -> Void)?
+    /// 单格 PiP 停止回调（AppState 挂：didStop 后立即跑回前台对账恢复播放，不等 scenePhase）
+    var onPipStopped: (() -> Void)?
     private var endObserver: NSObjectProtocol?
     private var statusObserver: NSKeyValueObservation?
     private var sizeObserver: NSKeyValueObservation?
@@ -31,10 +33,8 @@ final class CellController: NSObject, ObservableObject, Identifiable {
     private var pipActiveObserver: NSKeyValueObservation?
     /// 本格是否为自动画中画目标（由 AppState 按出声格→主格规则维护，全局只给一格开）
     private var pipAutoStartDesired = false
-    /// 本格最近一次拿到的 AVPlayerLayer（拼图模式销毁控制器后，切回单格模式按它重建）
+    /// 本格最近一次拿到的 AVPlayerLayer（setupPip 时记下；控制器全程常驻、只建一次，不销毁不重建）
     private weak var pipLayer: AVPlayerLayer?
-    /// 拼图模式抑制标记：页面只留拼图一个控制器期间，setupPip 只存层、不建单格控制器
-    private var pipSuppressed = false
     /// 全局同一时间只允许一个 PiP：记录当前持有 PiP 的格子（弱引用）
     private static weak var pipOwner: CellController?
 
@@ -129,11 +129,12 @@ final class CellController: NSObject, ObservableObject, Identifiable {
     func setMuted(_ muted: Bool) { player.isMuted = muted }
 
     // MARK: 画中画（AVPictureInPictureController 绑定本格的 AVPlayerLayer；v1.2.2 起装 delegate 只记系统回调日志，状态仍靠 refreshPipState 读实际值维护）
-    /// PlayerLayerView 拿到本格的 AVPlayerLayer 后调用；只建一次控制器
+    /// PlayerLayerView 拿到本格的 AVPlayerLayer 后调用；控制器全程常驻、只建一次，
+    /// 模式切换（单格/拼图/放大）只改 canStart 标记，永不销毁重建（v1.2.6 销毁重建引入回归：
+    /// 重建出的控制器 possible 闪断、start 后无 didStart，见 v1.2.6 真机日志）
     func setupPip(layer: AVPlayerLayer) {
         pipLayer = layer
         guard pipController == nil else { return }
-        guard !pipSuppressed else { return } // 拼图模式单控制器期间：只存层，不建
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             DiagLog.log("单格#\(index) setupPip：系统不支持 PiP，跳过")
             return
@@ -147,24 +148,6 @@ final class CellController: NSObject, ObservableObject, Identifiable {
         DiagLog.log("单格#\(index) PiP 控制器已创建 控制器=\(ObjectIdentifier(ctrl))，应用自动标记 canStart=\(pipAutoStartDesired)")
         PipAutoStartLog.apply(controller: ctrl, enabled: pipAutoStartDesired, tag: "单格#\(index)")
         refreshPipState()
-    }
-    /// 拼图模式（v1.2.6 按官方示例单控制器结构）：销毁本格单格控制器并抑制重建，页面只留拼图那一个控制器
-    func suppressPip() {
-        pipSuppressed = true
-        guard let ctrl = pipController else { return }
-        DiagLog.log("单格#\(index) 控制器销毁（拼图模式单控制器）：控制器=\(ObjectIdentifier(ctrl)) active=\(ctrl.isPictureInPictureActive)")
-        if ctrl.isPictureInPictureActive { ctrl.stopPictureInPicture() }
-        pipPossibleObserver?.invalidate(); pipPossibleObserver = nil
-        pipActiveObserver?.invalidate(); pipActiveObserver = nil
-        pipController = nil
-        isPipPossible = false
-        isPipActive = false
-        if CellController.pipOwner === self { CellController.pipOwner = nil }
-    }
-    /// 切回单格模式：解除抑制并按现有路径重建控制器（层还活着立刻建；层已随视图销毁则等 PlayerLayerView 回调 setupPip）
-    func enablePip() {
-        pipSuppressed = false
-        if pipController == nil, let layer = pipLayer { setupPip(layer: layer) }
     }
     /// 设置本格是否为自动画中画目标：上滑回主屏/切到其他 App 时目标格自动弹画中画（系统「自动开启画中画」开时生效）
     func setPipAutoStart(_ enabled: Bool) {
@@ -198,7 +181,7 @@ final class CellController: NSObject, ObservableObject, Identifiable {
             startPip()
         }
     }
-    /// 直接启动本格 PiP（手动按钮与拼图兜底共用）：返回是否真的发出了启动调用
+    /// 直接启动本格 PiP（手动按钮与切出主动调起共用）：返回是否真的发出了启动调用
     @discardableResult
     func startPip() -> Bool {
         guard let ctrl = pipController else {
@@ -209,7 +192,6 @@ final class CellController: NSObject, ObservableObject, Identifiable {
             DiagLog.log("单格#\(index) startPip：possible=false，未启动")
             return false
         }
-        CompositePipEngine.shared.stopIfActive() // 全局只许一个 PiP：先停拼图那路
         if let owner = CellController.pipOwner, owner !== self { owner.stopPip() }
         CellController.pipOwner = self
         ctrl.startPictureInPicture()
@@ -217,8 +199,6 @@ final class CellController: NSObject, ObservableObject, Identifiable {
         isPipActive = true // 先乐观标记，下一次 refreshPipState 以实际状态校正
         return true
     }
-    /// 停掉任意一格的单格 PiP（拼图 PiP 启动前调用，保证全局只有一个 PiP）
-    static func stopAnySinglePip() { pipOwner?.stopPip() }
     func stopPip() {
         if isPipActive { DiagLog.log("单格#\(index) stopPip") }
         pipController?.stopPictureInPicture()
@@ -245,6 +225,8 @@ extension CellController: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DiagLog.log("单格#\(index) delegate didStop")
         refreshPipState()
+        // v1.2.7：PiP 一停立刻通知 AppState 跑对账恢复（切出时被系统暂停的格不等 scenePhase 回 active）
+        onPipStopped?()
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
         DiagLog.log("单格#\(index) delegate restoreUserInterface 询问 → 回 true")

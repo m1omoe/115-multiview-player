@@ -45,20 +45,11 @@ struct SettingsView: View {
                     Button("重新打开登录页") { app.showLogin = true }
                     Button("退出登录", role: .destructive) { showLogoutConfirm = true }
                 }
-                Section(header: Text("画中画"), footer: Text("开：切到其他App或回主屏时自动以画中画继续播；每格菜单里也能手动开。拼图：全部画面拼成一张图一起送进画中画（iOS 同时只许一个画中画窗口）；单格：只送出声的那格。关：自动与手动都停用，已在画中画里的不会被强行关掉。")) {
+                Section(header: Text("画中画"), footer: Text("开：切到其他App或回主屏时自动以画中画继续播出声的那格；每格菜单里也能手动开。关：自动与手动都停用，已在画中画里的不会被强行关掉。")) {
                     Toggle("画中画", isOn: Binding(
                         get: { app.settings.pipEnabled },
                         set: { v in app.updateSettings { $0.pipEnabled = v } }
                     ))
-                    Picker("模式", selection: Binding(
-                        get: { app.settings.pipMode },
-                        set: { v in app.updateSettings { $0.pipMode = v } }
-                    )) {
-                        Text("单格").tag(PipMode.single)
-                        Text("拼图").tag(PipMode.mosaic)
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(!app.settings.pipEnabled)
                 }
                 Section(header: Text("数据备份"), footer: Text("格式与油猴脚本一致（115-multiview-player-backup v1），可与脚本互导。包含收藏夹、标记、筛选方案、设置与最近目录。")) {
                     Button("导出备份 JSON") { showExporter = true }

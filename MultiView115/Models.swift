@@ -133,7 +133,9 @@ enum LayoutMode: String, Codable, CaseIterable {
     }
 }
 
-/// 画中画模式：single 只送出声格；mosaic 把全部画面拼成一张图送一路 PiP（iOS 只许一个 PiP 窗口）
+/// 拼图渲染模式（v1.2.7 起仅决定 App 内画面形态，画中画一律走出声格单格路）：
+/// mosaic 时网格区域显示拼图合成表面；single 时各格显示自身画面。
+/// 设置页已无切换入口，本字段仅为兼容已存档设置而保留。
 enum PipMode: String, Codable, CaseIterable {
     case single, mosaic
     var label: String {
@@ -152,7 +154,7 @@ struct PlayerSettings: Codable, Equatable {
     var smartAspectMode: Bool = true
     var videoEndMode: String = "loop"   // loop | next
     var pipEnabled: Bool = true         // 画中画总开关（自动+手动）
-    var pipMode: PipMode = .mosaic      // 画中画模式，默认拼图
+    var pipMode: PipMode = .mosaic      // 拼图渲染模式，默认拼图（仅存档兼容，设置页已无入口）
     var filters: ExploreFilters = ExploreFilters()
     var cellCount: Int { layoutMode.cellCount(gridCount: layoutCount, dualSmall: dualSmallCount) }
 }
