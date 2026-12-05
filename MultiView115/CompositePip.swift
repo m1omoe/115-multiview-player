@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVKit
 import AVFoundation
 import CoreImage
@@ -66,8 +67,11 @@ final class CompositePipEngine: NSObject {
     private var lastPausedAnswer: Bool?
     /// 宿主视图弱引用：start 全量状态要读它的 isHidden/alpha
     weak var hostView: CompositeHostView?
-    /// start 瞬间是否已把宿主视图临时提到父视图最前（启动失败/会话结束/管线拆除后恢复原层级）
+    /// start 瞬间是否已把宿主视图临时摘到 key window 最顶层（v1.2.5 真提层；启动失败/会话结束/管线拆除后放回原位）
     private var hostRaisedToFront = false
+    /// 提层前的原父视图与原 index（放回原位用）
+    private weak var hostOriginalSuperview: UIView?
+    private var hostOriginalIndex = 0
     /// 最近一帧样本的 timing duration（start 全量状态行用：秒数 + 是否 valid）
     private var lastSampleDuration: CMTime?
     /// 宿主视图上报的 frame 与是否在窗口里（轮询日志用；CALayer 无公开 window 属性，看宿主视图的）
@@ -204,36 +208,66 @@ final class CompositePipEngine: NSObject {
         lastPolledActive = a
     }
 
-    // MARK: 宿主视图提层（v1.2.4 嫌疑②：样本层被四格不透明播放器图层完全盖住时，系统可能以 -1001 拒启；
-    // 官方示例里样本层是最前面的可见画面。start 瞬间把宿主视图提到父视图最前，会话结束/启动失败再恢复）
+    // MARK: 宿主视图提层（嫌疑②：样本层被四格不透明播放器图层盖住时系统可能以 -1001 拒启，官方示例里样本层是最前面的可见画面。
+    // v1.2.4 的 bringSubviewToFront 是空操作：宿主视图被 SwiftUI 包裹层独占一层，真机日志 index 恒 0→0、父视图共 1 个子视图。
+    // v1.2.5 改真提层：start 前把宿主视图从当前父视图临时摘下、加到 key window 最顶层（frame 对齐窗口 bounds）；
+    // failedToStart 立刻放回原位；didStart 后保持不动（App 已退后台无妨），didStop/restore 时放回原位再让界面显示）
 
-    /// 只动宿主视图本身在父视图内的顺序（ZStack 里它本是第一个子视图=最底层），格子与菜单的相对层级不碰
+    /// 当前 key window：优先宿主视图所在窗口，其次前台场景的 keyWindow
+    private func keyWindow() -> UIWindow? {
+        if let w = hostView?.window { return w }
+        for scene in UIApplication.shared.connectedScenes {
+            guard let ws = scene as? UIWindowScene,
+                  ws.activationState == .foregroundActive || ws.activationState == .foregroundInactive else { continue }
+            if let w = ws.keyWindow { return w }
+            if let w = ws.windows.first(where: { $0.isKeyWindow }) { return w }
+        }
+        return nil
+    }
+
+    /// 把宿主视图临时摘到 key window 最顶层并记日志；取不到 window 或原父视图为空时记日志并放弃提层（调用方照常 start，别崩）
     private func raiseHostViewToFront() {
-        guard let hv = hostView, let parent = hv.superview else {
-            DiagLog.log("拼图 升层：hostView 或 superview 为 nil，跳过")
+        guard let hv = hostView else {
+            DiagLog.log("拼图 升层：hostView 为 nil，跳过提层")
             return
         }
         if hostRaisedToFront {
-            DiagLog.log("拼图 升层：已在最前，跳过")
+            DiagLog.log("拼图 升层：已提层，跳过")
             return
         }
-        let before = parent.subviews.firstIndex(of: hv) ?? -1
-        parent.bringSubviewToFront(hv)
+        guard let parent = hv.superview else {
+            DiagLog.log("拼图 升层：宿主视图无父视图（原父视图为空），跳过提层直接 start")
+            return
+        }
+        guard let window = keyWindow() else {
+            DiagLog.log("拼图 升层：取不到 key window，跳过提层直接 start")
+            return
+        }
+        hostOriginalSuperview = parent
+        hostOriginalIndex = parent.subviews.firstIndex(of: hv) ?? 0
+        window.addSubview(hv)
+        hv.frame = window.bounds
         hostRaisedToFront = true
-        let after = parent.subviews.firstIndex(of: hv) ?? -1
-        DiagLog.log("拼图 升层：宿主视图已提到父视图最前 index \(before)→\(after)/共\(parent.subviews.count) 个子视图")
+        let idx = window.subviews.firstIndex(of: hv) ?? -1
+        DiagLog.log("拼图 升层：宿主视图已摘到 key window 最顶层 window子视图=\(window.subviews.count) 宿主index=\(idx)（原父视图子视图=\(parent.subviews.count) 原index=\(hostOriginalIndex)）")
     }
-    /// 恢复宿主视图回父视图最底层（= 它在 ZStack 里的原始位置）；failedToStart / didStop / 管线拆除时调用
+    /// 把宿主视图放回原父视图的原 index 并记日志；failedToStart / didStop / restoreUserInterface / 管线拆除时调用
     private func restoreHostViewOrder(reason: String) {
         guard hostRaisedToFront else { return }
         hostRaisedToFront = false
-        guard let hv = hostView, let parent = hv.superview else {
-            DiagLog.log("拼图 降层：提层标记已复位，但 hostView/superview 为 nil（\(reason)）")
+        guard let hv = hostView else {
+            DiagLog.log("拼图 降层：提层标记已复位，但 hostView 为 nil（\(reason)）")
+            hostOriginalSuperview = nil
             return
         }
-        parent.sendSubviewToBack(hv)
+        guard let parent = hostOriginalSuperview else {
+            DiagLog.log("拼图 降层：原父视图已释放，宿主视图留在当前父视图（\(reason)）")
+            return
+        }
+        parent.insertSubview(hv, at: min(hostOriginalIndex, parent.subviews.count))
+        hostOriginalSuperview = nil
         let idx = parent.subviews.firstIndex(of: hv) ?? -1
-        DiagLog.log("拼图 降层：宿主视图已恢复原层级（\(reason)）index=\(idx)/共\(parent.subviews.count) 个子视图")
+        DiagLog.log("拼图 降层：宿主视图已放回原父视图原位（\(reason)）index=\(idx)/共\(parent.subviews.count) 个子视图")
     }
 
     // MARK: 手动启停
@@ -405,9 +439,22 @@ extension CompositePipEngine: AVPictureInPictureSampleBufferPlaybackDelegate {
         return String(format: "%.3f", t.seconds)
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
-        DiagLog.log("拼图 delegate setPlaying：playing=\(playing)（焦点格 rate=\(focusPlayer.map { "\($0.rate)" } ?? "nil")，转发 \(sources.count) 格）")
-        for s in sources { if playing { s.player.play() } else { s.player.pause() } }
-        DispatchQueue.main.async { [weak self] in self?.onSetPlaying?(playing) }
+        let active = pictureInPictureController.isPictureInPictureActive
+        let focusRate = focusPlayer.map { "\($0.rate)" } ?? "nil"
+        if playing {
+            DiagLog.log("拼图 delegate setPlaying：playing=true pipActive=\(active)（焦点格 rate=\(focusRate)），转发播放 \(sources.count) 格")
+            for s in sources { s.player.play() }
+            DispatchQueue.main.async { [weak self] in self?.onSetPlaying?(true) }
+        } else if active {
+            // PiP 会话中用户在 PiP 窗口按了暂停：真意图，转发暂停并同步意图标记
+            DiagLog.log("拼图 delegate setPlaying：playing=false pipActive=true（PiP 窗口内暂停，焦点格 rate=\(focusRate)），转发暂停 \(sources.count) 格")
+            for s in sources { s.player.pause() }
+            DispatchQueue.main.async { [weak self] in self?.onSetPlaying?(false) }
+        } else {
+            // v1.2.5：PiP 未 active 时的 setPlaying(false) 是启动失败/切后台时系统的误伤（v1.2.4 真机回归：
+            // 无条件转发把全部源 player 暂停、意图标记也被同步成暂停，回前台无人恢复）。只记日志，不执行、意图不动。
+            DiagLog.log("拼图 delegate setPlaying：playing=false pipActive=false（非 PiP 会话内的暂停回调，疑似系统误伤，只记不转发；焦点格 rate=\(focusRate)）")
+        }
     }
     func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
         guard let item = focusPlayer?.currentItem else {
@@ -492,7 +539,8 @@ extension CompositePipEngine: AVPictureInPictureControllerDelegate {
         }
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-        DiagLog.log("拼图 delegate restoreUserInterface 询问 → 回 true")
+        DiagLog.log("拼图 delegate restoreUserInterface 询问 → 先把宿主视图放回原位再回 true")
+        restoreHostViewOrder(reason: "restoreUserInterface")
         completionHandler(true)
     }
 }

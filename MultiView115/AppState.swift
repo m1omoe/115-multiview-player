@@ -268,6 +268,8 @@ final class AppState: ObservableObject {
         guard phase == .inactive else {
             if phase == .background {
                 DiagLog.log("handleScenePhase：phase=background 不再主动调起（调起时机为 inactive），跳过")
+            } else if phase == .active {
+                reconcilePlaybackOnForeground()
             }
             return
         }
@@ -292,6 +294,19 @@ final class AppState: ObservableObject {
             DiagLog.log("handleScenePhase：主动调起前（单格）路由=\(route)")
             startSinglePipFallback(reason: "inactive主动调起")
             DiagLog.log("handleScenePhase：主动调起后（单格）单格active=\(visibleCells.contains { $0.isPipActive })")
+        }
+    }
+    /// 回前台对账（v1.2.5）：切出去时被误暂停的格子回前台自动恢复播放。
+    /// 只动「用户意图在播（isPausedByUser=false，即 CellController 现有播放状态）但 player 实际已暂停
+    /// （rate=0 且 timeControlStatus=.paused）」的格；用户手动暂停的格（意图为暂停）不碰，缓冲中（waiting）的格不碰。
+    private func reconcilePlaybackOnForeground() {
+        for cell in visibleCells where cell.item != nil {
+            guard !cell.isPausedByUser else { continue }
+            let p = cell.player
+            if p.rate == 0 && p.timeControlStatus == .paused {
+                DiagLog.log("回前台对账：格#\(cell.index) 意图在播但 player 已暂停（rate=0 timeControlStatus=paused），自动 play() 恢复")
+                p.play()
+            }
         }
     }
     func setAudioSource(_ index: Int) {
