@@ -45,6 +45,28 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        // v1.2.9：拼图 PiP 停止同样立即对账恢复（与单格路同一口径）
+        CompositePipEngine.shared.onPipStopped = { [weak self] in
+            Task { @MainActor in
+                DiagLog.log("拼图 PiP didStop 触发对账：立即检查各格播放恢复")
+                self?.reconcilePlaybackOnForeground()
+            }
+        }
+        // v1.2.9：拼图 PiP 窗口的播放/暂停转发到出声格，并同步该格意图标记
+        // （暂停同步 isPausedByUser=true，回前台对账就不会把用户在 PiP 里按的暂停误恢复）
+        CompositePipEngine.shared.onPipSetPlaying = { [weak self] playing in
+            Task { @MainActor in
+                guard let self, self.visibleCells.indices.contains(self.lastAudioIndex) else { return }
+                let cell = self.visibleCells[self.lastAudioIndex]
+                if playing {
+                    cell.player.play(); cell.isPausedByUser = false
+                    DiagLog.log("拼图 PiP setPlaying(true) 已转发：格#\(cell.index) play()")
+                } else {
+                    cell.player.pause(); cell.isPausedByUser = true
+                    DiagLog.log("拼图 PiP setPlaying(false) 已转发：格#\(cell.index) pause()（PiP 窗口暂停，同步意图）")
+                }
+            }
+        }
     }
 
     // MARK: 登录
@@ -122,20 +144,32 @@ final class AppState: ObservableObject {
     }
     /// 当前自动画中画目标格下标（以最近一次出声格为准）
     var pipTargetIndex: Int? { computePipTargetIndex(audioIdx: lastAudioIndex) }
-    /// 当前自动画中画目标格（拼图模式下各格菜单的画中画按钮都作用于它）
+    /// 当前自动画中画目标格（单格路时各格菜单的画中画按钮作用于本格，此访问器备路由外引用）
     var pipTargetCell: CellController? {
         guard let i = pipTargetIndex, visibleCells.indices.contains(i) else { return nil }
         return visibleCells[i]
     }
-    /// 自动画中画只给目标格开 canStart，其余格 false（控制器全程常驻，只切标记不销毁）；
-    /// 焦点/出声/布局/加载变化都走 updateAudio，这里随之迁移
+    /// 拼图 PiP 状态（格子菜单按钮读：possible/active）与启停入口（v1.2.9）
+    var compositePipPossible: Bool { CompositePipEngine.shared.pipPossible }
+    var compositePipActiveNow: Bool { CompositePipEngine.shared.pipActive }
+    func toggleCompositePip() { CompositePipEngine.shared.togglePip() }
+    /// 自动画中画目标维护：拼图路由（拼图模式+拼图档）时自动目标是拼图控制器——
+    /// 各单格 canStart 全关、拼图引擎开；其余情况（单格档/放大态/格数不足）走单格路：
+    /// 只给目标格开 canStart，其余 false（单格控制器全程常驻，只切标记不销毁）
     private func updatePipAutoTarget(audioIdx: Int) {
+        if compositePipApplicable {
+            for cell in visibleCells { cell.setPipAutoStart(false) }
+            CompositePipEngine.shared.setPipAutoStart(true)
+            return
+        }
+        CompositePipEngine.shared.setPipAutoStart(false)
         let target = computePipTargetIndex(audioIdx: audioIdx)
         for (i, cell) in visibleCells.enumerated() { cell.setPipAutoStart(i == target) }
     }
 
-    // MARK: 画中画路由（v1.2.7 收尾：画中画只走单格路，拼图引擎只管 App 内拼图渲染）
-    /// 拼图渲染适用条件：总开关开 + 拼图模式 + 非放大态 + 有内容的格 ≥2（不足 2 格退化为各格原生画面）
+    // MARK: 画中画路由（v1.2.9：拼图 PiP 按调研清单回归——拼图模式+拼图档走拼图控制器，
+    // 单格档与放大态走 v1.2.7 的目标格单格路；单格控制器仍全程常驻、didStop/回前台对账不变）
+    /// 拼图适用条件：总开关开 + 拼图档 + 非放大态 + 有内容的格 ≥2（不足 2 格退化为各格原生画面 + 单格路）
     var compositePipApplicable: Bool {
         settings.pipEnabled && settings.pipMode == .mosaic && focusIndex == nil
             && visibleCells.filter { $0.item != nil }.count >= 2
@@ -145,19 +179,20 @@ final class AppState: ObservableObject {
         let contentCount = visibleCells.filter { $0.item != nil }.count
         let routeCtx = "pipEnabled=\(settings.pipEnabled) mode=\(settings.pipMode.rawValue) 内容格=\(contentCount) 放大态=\(focusIndex != nil)"
         if compositePipApplicable {
-            DiagLog.log("PiP 路由：拼图渲染预热（画中画走焦点格单格）\(routeCtx)")
+            DiagLog.log("PiP 路由：走拼图（渲染+拼图 PiP）\(routeCtx)")
             let (canvas, slots) = compositeLayout()
             engine.configure(slots: slots, canvas: canvas)
+            // 播放委托的焦点 = 出声格（与单格路目标格同一口径）
+            if visibleCells.indices.contains(audioIdx) { engine.setFocusPlayer(visibleCells[audioIdx].player) }
         } else {
             let decision: String
             if !settings.pipEnabled { decision = "全关（总开关关）" }
-            else if settings.pipMode == .mosaic && focusIndex != nil { decision = "单格渲染（放大态退化）" }
-            else if settings.pipMode == .mosaic { decision = "单格渲染（拼图内容格不足2）" }
-            else { decision = "单格渲染" }
+            else if settings.pipMode == .mosaic && focusIndex != nil { decision = "单格（放大态退化）" }
+            else if settings.pipMode == .mosaic { decision = "单格（拼图内容格不足2）" }
+            else { decision = "单格" }
             DiagLog.log("PiP 路由：\(decision) \(routeCtx)")
             engine.teardown()
         }
-        // 两种渲染形态下画中画都走同一条单格路：目标格 canStart=true、其余 false，控制器常驻不销毁
         updatePipAutoTarget(audioIdx: audioIdx)
     }
     /// 拼图画布与槽位：几何与播放页横屏布局一致（画布恒横屏）；≤4 格 720p，更多 1080p
@@ -199,8 +234,8 @@ final class AppState: ObservableObject {
         }
         return (canvas, slots)
     }
-    /// 单格 PiP 启动（切出主动调起与兜底共用）：出声格 → 焦点格 → 正在播的格 → 任意有内容格，逐个试直接 start。
-    /// 拼图模式下同样走这里——目标即出声/焦点格的常驻单格控制器，与单格模式同一条已验证路径。
+    /// 单格 PiP 启动（单格档主动调起 + 拼图调起发不出时的兜底共用）：出声格 → 焦点格 → 正在播的格 →
+    /// 任意有内容格，逐个试直接 start。目标即出声/焦点格的常驻单格控制器（v1.2.7 已验证路径）。
     func startSinglePipFallback(reason: String) {
         var order: [Int] = []
         if visibleCells.indices.contains(lastAudioIndex) { order.append(lastAudioIndex) }
@@ -226,11 +261,12 @@ final class AppState: ObservableObject {
     /// v1.2.2 起调起时机改到 → inactive（上滑切出正经过这一拍）：无任一路 PiP 在开时按当前路由主动调 start。
     /// 已 active 的不重复调；startPictureInPicture 对已启动/启动中的控制器是幂等无操作，与系统自动标记重复触发无害（日志观察）。
     func handleScenePhase(_ phase: ScenePhase) {
+        let engine = CompositePipEngine.shared
         let anySingleActive = visibleCells.contains { $0.isPipActive }
         let focusIdx = visibleCells.indices.contains(lastAudioIndex) ? lastAudioIndex : (focusIndex ?? 0)
         let focusPlayer = visibleCells.indices.contains(focusIdx) ? visibleCells[focusIdx].player : nil
-        let route = !settings.pipEnabled ? "全关" : (compositePipApplicable ? "拼图渲染·单格PiP" : "单格")
-        DiagLog.log("handleScenePhase：phase=\(phase) 路由=\(route) pipEnabled=\(settings.pipEnabled) 单格active=\(anySingleActive) 焦点格#\(focusIdx) rate=\(focusPlayer?.rate ?? -1) timeControlStatus=\(tcsText(focusPlayer))")
+        let route = !settings.pipEnabled ? "全关" : (compositePipApplicable ? "拼图" : "单格")
+        DiagLog.log("handleScenePhase：phase=\(phase) 路由=\(route) pipEnabled=\(settings.pipEnabled) 拼图possible=\(engine.pipPossible) 拼图active=\(engine.pipActive) 单格active=\(anySingleActive) 焦点格#\(focusIdx) rate=\(focusPlayer?.rate ?? -1) timeControlStatus=\(tcsText(focusPlayer))")
         guard phase == .inactive else {
             if phase == .background {
                 DiagLog.log("handleScenePhase：phase=background 不再主动调起（调起时机为 inactive），跳过")
@@ -243,11 +279,22 @@ final class AppState: ObservableObject {
             DiagLog.log("handleScenePhase：pipEnabled=false，跳过主动调起")
             return
         }
-        if anySingleActive {
+        if anySingleActive || engine.pipActive {
             DiagLog.log("handleScenePhase：已有 PiP active，跳过主动调起（防重复调起）")
             return
         }
-        // 拼图模式与单格模式同一条路：调起目标格（出声/焦点格）的常驻单格控制器
+        if compositePipApplicable {
+            // 拼图模式+拼图档：调起拼图控制器（引擎内带重试阶梯）；
+            // 控制器未建/possible=false 发不出调用时，退回 v1.2.7 的目标格单格路兜底
+            DiagLog.log("handleScenePhase：主动调起前（拼图）possible=\(engine.pipPossible) active=\(engine.pipActive)")
+            if !engine.startPip() {
+                DiagLog.log("handleScenePhase：拼图调起未发出（控制器未建/possible=false），退单格兜底")
+                startSinglePipFallback(reason: "拼图不可用退单格")
+            }
+            DiagLog.log("handleScenePhase：主动调起后（拼图）拼图active=\(engine.pipActive) 单格active=\(visibleCells.contains { $0.isPipActive })")
+            return
+        }
+        // 单格档/放大态：调起目标格（出声/焦点格）的常驻单格控制器
         DiagLog.log("handleScenePhase：主动调起前（单格）路由=\(route)")
         startSinglePipFallback(reason: "inactive主动调起")
         DiagLog.log("handleScenePhase：主动调起后（单格）单格active=\(visibleCells.contains { $0.isPipActive })")

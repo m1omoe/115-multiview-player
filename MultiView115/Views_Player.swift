@@ -262,11 +262,11 @@ struct CellView: View {
             }
             ctrl("forward.end.fill") { Task { await app.nextCell(cell) } }
             if app.settings.pipEnabled {
-                if app.compositePipApplicable, let target = app.pipTargetCell {
-                    // 拼图模式（v1.2.7 收尾）：任意格的画中画按钮都启停目标格（出声格）的单格 PiP
-                    ctrl(target.isPipActive ? "pip.exit" : "pip.enter", active: target.isPipActive) { target.togglePip() }
-                        .disabled(!target.isPipPossible && !target.isPipActive)
-                        .opacity(!target.isPipPossible && !target.isPipActive ? 0.35 : 1)
+                if app.compositePipApplicable {
+                    // 拼图模式+拼图档（v1.2.9）：任意格的画中画按钮都启停拼图 PiP（全部画面拼进一个窗口）
+                    ctrl(app.compositePipActiveNow ? "pip.exit" : "pip.enter", active: app.compositePipActiveNow) { app.toggleCompositePip() }
+                        .disabled(!app.compositePipPossible && !app.compositePipActiveNow)
+                        .opacity(!app.compositePipPossible && !app.compositePipActiveNow ? 0.35 : 1)
                 } else {
                     ctrl(cell.isPipActive ? "pip.exit" : "pip.enter", active: cell.isPipActive) { cell.togglePip() }
                         .disabled(!cell.isPipPossible && !cell.isPipActive)
