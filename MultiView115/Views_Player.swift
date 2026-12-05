@@ -10,8 +10,10 @@ struct PlayerView: View {
             GeometryReader { geo in
                 ZStack {
                     Color.black.ignoresSafeArea()
-                    CompositeLayerView() // 拼图 PiP 的样本缓冲层宿主（被格子盖住，仅供 PiP 取流）
-                    layoutContent(size: geo.size)
+                    CompositeLayerView() // 拼图 PiP 的样本缓冲层宿主（backing layer 化，v1.2.6）
+                    // v1.2.6：拼图模式下拼图表面就是网格区域的可见主表面——格子只叠覆盖层
+                    //（透明底 + 点按热区/信息条/菜单）在它之上，格子画面层不渲染（player 照常播，供音频与取帧）
+                    layoutContent(size: geo.size, overlayOnly: app.compositePipApplicable)
                 }
             }
             .navigationTitle("115多画面")
@@ -59,15 +61,15 @@ struct PlayerView: View {
         }
     }
 
-    private func layoutContent(size: CGSize) -> AnyView {
+    private func layoutContent(size: CGSize, overlayOnly: Bool) -> AnyView {
         if let focus = app.focusIndex, focus < app.visibleCells.count {
-            return AnyView(CellView(cell: app.visibleCells[focus]).frame(width: size.width, height: size.height))
+            return AnyView(CellView(cell: app.visibleCells[focus], overlayOnly: false).frame(width: size.width, height: size.height))
         }
         switch app.settings.layoutMode {
-        case .grid: return AnyView(gridLayout(size: size))
-        case .main2: return AnyView(mainLayout(size: size, smallCount: 2))
-        case .main5: return AnyView(mainLayout(size: size, smallCount: 5))
-        case .mainDual: return AnyView(dualLayout(size: size))
+        case .grid: return AnyView(gridLayout(size: size, overlayOnly: overlayOnly))
+        case .main2: return AnyView(mainLayout(size: size, smallCount: 2, overlayOnly: overlayOnly))
+        case .main5: return AnyView(mainLayout(size: size, smallCount: 5, overlayOnly: overlayOnly))
+        case .mainDual: return AnyView(dualLayout(size: size, overlayOnly: overlayOnly))
         }
     }
     private func gridDims(landscape: Bool) -> (Int, Int) {
@@ -78,7 +80,7 @@ struct PlayerView: View {
             switch n { case 2: return (1, 2); case 4: return (2, 2); case 6: return (2, 3); case 9: return (3, 3); case 12: return (3, 4); default: return (2, 2) }
         }
     }
-    private func gridLayout(size: CGSize) -> some View {
+    private func gridLayout(size: CGSize, overlayOnly: Bool) -> some View {
         let landscape = size.width >= size.height
         let (cols, rows) = gridDims(landscape: landscape)
         let cells = app.visibleCells
@@ -88,22 +90,22 @@ struct PlayerView: View {
                     ForEach(0..<cols, id: \.self) { c in
                         let idx = r * cols + c
                         if idx < cells.count {
-                            CellView(cell: cells[idx])
+                            CellView(cell: cells[idx], overlayOnly: overlayOnly)
                         } else { Color.black }
                     }
                 }
             }
         }.padding(2)
     }
-    private func mainLayout(size: CGSize, smallCount: Int) -> AnyView {
+    private func mainLayout(size: CGSize, smallCount: Int, overlayOnly: Bool) -> AnyView {
         let cells = app.visibleCells
         if size.width >= size.height {
             return AnyView(
                 HStack(spacing: 2) {
-                    CellView(cell: cells[0]).frame(width: size.width * 0.66)
+                    CellView(cell: cells[0], overlayOnly: overlayOnly).frame(width: size.width * 0.66)
                     VStack(spacing: 2) {
                         ForEach(1...smallCount, id: \.self) { i in
-                            if i < cells.count { CellView(cell: cells[i]) }
+                            if i < cells.count { CellView(cell: cells[i], overlayOnly: overlayOnly) }
                         }
                     }
                 }.padding(2)
@@ -113,28 +115,28 @@ struct PlayerView: View {
         let rows = Int(ceil(Double(smallCount) / Double(cols)))
         return AnyView(
             VStack(spacing: 2) {
-                CellView(cell: cells[0]).frame(height: size.height * 0.52)
+                CellView(cell: cells[0], overlayOnly: overlayOnly).frame(height: size.height * 0.52)
                 ForEach(0..<rows, id: \.self) { r in
                     HStack(spacing: 2) {
                         ForEach(0..<cols, id: \.self) { c in
                             let idx = 1 + r * cols + c
-                            if idx <= smallCount && idx < cells.count { CellView(cell: cells[idx]) } else { Color.clear }
+                            if idx <= smallCount && idx < cells.count { CellView(cell: cells[idx], overlayOnly: overlayOnly) } else { Color.clear }
                         }
                     }
                 }
             }.padding(2)
         )
     }
-    private func dualLayout(size: CGSize) -> AnyView {
+    private func dualLayout(size: CGSize, overlayOnly: Bool) -> AnyView {
         let cells = app.visibleCells
         let smalls = Array(cells.dropFirst(2))
         if size.width >= size.height {
             return AnyView(
                 HStack(spacing: 2) {
-                    VStack(spacing: 2) { CellView(cell: cells[0]); CellView(cell: cells[1]) }
+                    VStack(spacing: 2) { CellView(cell: cells[0], overlayOnly: overlayOnly); CellView(cell: cells[1], overlayOnly: overlayOnly) }
                         .frame(width: size.width * 0.68)
                     VStack(spacing: 2) {
-                        ForEach(smalls) { cell in CellView(cell: cell) }
+                        ForEach(smalls) { cell in CellView(cell: cell, overlayOnly: overlayOnly) }
                     }
                 }.padding(2)
             )
@@ -143,13 +145,13 @@ struct PlayerView: View {
         let rows = Int(ceil(Double(smalls.count) / Double(cols)))
         return AnyView(
             VStack(spacing: 2) {
-                HStack(spacing: 2) { CellView(cell: cells[0]); CellView(cell: cells[1]) }
+                HStack(spacing: 2) { CellView(cell: cells[0], overlayOnly: overlayOnly); CellView(cell: cells[1], overlayOnly: overlayOnly) }
                     .frame(height: size.height * 0.42)
                 ForEach(0..<rows, id: \.self) { r in
                     HStack(spacing: 2) {
                         ForEach(0..<cols, id: \.self) { c in
                             let idx = r * cols + c
-                            if idx < smalls.count { CellView(cell: smalls[idx]) } else { Color.clear }
+                            if idx < smalls.count { CellView(cell: smalls[idx], overlayOnly: overlayOnly) } else { Color.clear }
                         }
                     }
                 }
@@ -162,6 +164,8 @@ struct PlayerView: View {
 /// 单格视图：视频 + 顶部信息 + 底部操作条（锁定/声音/喜欢/不喜欢/排除/换一个/同目录/画质/放大）
 struct CellView: View {
     @ObservedObject var cell: CellController
+    /// 拼图模式覆盖层形态（v1.2.6）：不渲染本格画面层（拼图表面是可见主表面），只叠透明底 + 信息条/菜单/点按热区
+    var overlayOnly: Bool = false
     @EnvironmentObject var app: AppState
     @EnvironmentObject var store: LocalStore
     @State private var showControls = false
@@ -177,9 +181,11 @@ struct CellView: View {
     }
     var body: some View {
         ZStack {
-            Color.black
-            PlayerLayerView(player: cell.player, videoSize: cell.videoSize, smartAspect: app.settings.smartAspectMode,
-                            onLayer: { layer in cell.setupPip(layer: layer) })
+            if !overlayOnly {
+                Color.black
+                PlayerLayerView(player: cell.player, videoSize: cell.videoSize, smartAspect: app.settings.smartAspectMode,
+                                onLayer: { layer in cell.setupPip(layer: layer) })
+            }
             if cell.isLoading { ProgressView().tint(.white) }
             VStack {
                 topBar

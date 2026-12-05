@@ -149,7 +149,8 @@ final class AppState: ObservableObject {
         }
         if compositePipApplicable {
             DiagLog.log("PiP 路由：走拼图预热 \(routeCtx)")
-            for cell in visibleCells { cell.setPipAutoStart(false) } // 单格自动标记全关，避免两路抢
+            // v1.2.6 单控制器（官方示例结构）：单格自动标记全关 + 单格控制器销毁抑制，页面只留拼图一个控制器
+            for cell in visibleCells { cell.setPipAutoStart(false); cell.suppressPip() }
             let (canvas, slots) = compositeLayout()
             engine.configure(slots: slots, canvas: canvas, focusPlayer: compositeFocusPlayer(), autoStart: true)
         } else {
@@ -160,6 +161,7 @@ final class AppState: ObservableObject {
             else { decision = "走单格" }
             DiagLog.log("PiP 路由：\(decision) \(routeCtx)")
             engine.teardown()
+            for cell in visibleCells { cell.enablePip() } // 切回单格：解除抑制、按现有路径重建单格控制器
             updatePipAutoTarget(audioIdx: audioIdx)
         }
     }

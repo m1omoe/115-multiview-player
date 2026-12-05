@@ -15,8 +15,10 @@ import QuartzCore
 final class CompositePipEngine: NSObject {
     static let shared = CompositePipEngine()
 
-    /// PiP 内容层：必须挂进视图层级（播放页的 CompositeLayerView 负责），否则 PiP 无法启动
-    let displayLayer = AVSampleBufferDisplayLayer()
+    /// PiP 内容层（v1.2.6 按苹果官方示例结构）：不再是游离层/子层，而是拼图宿主视图
+    /// CompositeHostView 的 backing layer 本人（layerClass 化），由宿主视图初始化时经 attachHostLayer 交进来；
+    /// 宿主视图未挂载前为 nil，configure 会延后到挂载后补跑
+    private(set) var displayLayer: AVSampleBufferDisplayLayer?
 
     /// 可能/活跃状态变化（主队列回调）
     var onStateChange: (() -> Void)?
@@ -61,19 +63,29 @@ final class CompositePipEngine: NSObject {
     private var pollTimer: Timer?
     private var lastPolledPossible: Bool?
     private var lastPolledActive: Bool?
-    /// 最近一帧的入队 PTS（CACurrentMediaTime 锚点秒数）：供 start 全量状态与帧汇总核对 PTS 在走
+    /// 最近一帧的入队 PTS（秒数，v1.2.6 起为 itemTime→hostTime 换算值）：供 start 全量状态与帧汇总核对 PTS 在走
     private var lastPTSSeconds: Double?
     /// isPlaybackPaused 上次应答（只在变化时记日志，免刷屏）
     private var lastPausedAnswer: Bool?
     /// 宿主视图弱引用：start 全量状态要读它的 isHidden/alpha
     weak var hostView: CompositeHostView?
-    /// start 瞬间是否已把宿主视图临时摘到 key window 最顶层（v1.2.5 真提层；启动失败/会话结束/管线拆除后放回原位）
-    private var hostRaisedToFront = false
-    /// 提层前的原父视图与原 index（放回原位用）
-    private weak var hostOriginalSuperview: UIView?
-    private var hostOriginalIndex = 0
     /// 最近一帧样本的 timing duration（start 全量状态行用：秒数 + 是否 valid）
     private var lastSampleDuration: CMTime?
+    /// v1.2.6：控制器延后创建——configure 只把管线跑起来（帧先入队），首帧入队后才建控制器（与官方示例时序一致）
+    private var controllerPending = false
+    private var pendingAutoStart = true
+    /// configure 时宿主层还没挂载：先存参数，attachHostLayer 时补跑
+    private var deferredConfig: (slots: [(player: AVPlayer, rect: CGRect)], canvas: CGSize, focusPlayer: AVPlayer?, autoStart: Bool)?
+    /// 最近一次 configure 的完整参数（宿主层中途换人时按它重建管线）
+    private var lastConfig: (slots: [(player: AVPlayer, rect: CGRect)], canvas: CGSize, focusPlayer: AVPlayer?, autoStart: Bool)?
+    /// v1.2.6：官方时间基——host-clock controlTimebase（configure 时设到显示层，起点=当前 host time，rate=1.0）
+    private var controlTimebase: CMTimebase?
+    /// 最近一帧合成时由 videoOutput 的 itemTime→hostTime 换算得到的 PTS（入队盖戳用，不再用 tick 时刻现盖）
+    private var lastComposedHostPTS: CMTime?
+    /// 最近一帧 PTS 的来源（日志用："itemTime→hostTime" / "host clock 兜底"）
+    private var lastPTSSource = "无"
+    /// 上一帧实际入队的 PTS（保证单调递增，防换算值回退被层拒收）
+    private var lastEnqueuedPTS: CMTime?
     /// 宿主视图上报的 frame 与是否在窗口里（轮询日志用；CALayer 无公开 window 属性，看宿主视图的）
     private(set) var hostFrame: CGRect = .zero
     private(set) var hostInWindow = false
@@ -84,15 +96,56 @@ final class CompositePipEngine: NSObject {
 
     private override init() { super.init() }
 
+    // MARK: 宿主层挂载（v1.2.6 backing layer 化）
+
+    /// CompositeHostView 初始化时把它的 backing layer（layerClass = AVSampleBufferDisplayLayer）交进来。
+    /// 层换人且管线已在跑：按最近一次 configure 参数在新层上重建；有延后配置则补跑。
+    func attachHostLayer(_ layer: AVSampleBufferDisplayLayer) {
+        guard displayLayer !== layer else { return }
+        let hadPipeline = pipController != nil || !sources.isEmpty || controllerPending
+        displayLayer = layer
+        DiagLog.log("拼图 宿主层挂载：backing layer 已接管（layerClass 化）hadPipeline=\(hadPipeline)")
+        if hadPipeline, let c = lastConfig {
+            teardownPipeline()
+            configure(slots: c.slots, canvas: c.canvas, focusPlayer: c.focusPlayer, autoStart: c.autoStart)
+        } else if let d = deferredConfig {
+            deferredConfig = nil
+            DiagLog.log("拼图 宿主层挂载：补跑此前延后的 configure")
+            configure(slots: d.slots, canvas: d.canvas, focusPlayer: d.focusPlayer, autoStart: d.autoStart)
+        }
+    }
+
+    /// 官方时间基：host-clock controlTimebase 设到显示层（起点=当前 host time，rate=1.0）；已设则不重设
+    private func setupControlTimebaseIfNeeded(_ layer: AVSampleBufferDisplayLayer) {
+        if controlTimebase != nil, layer.controlTimebase != nil {
+            DiagLog.log("拼图 configure：controlTimebase 已在（host-clock），不重设；入队 PTS 来源=videoOutput itemTime→hostTime 换算")
+            return
+        }
+        let clock = CMClockGetHostTimeClock()
+        var tb: CMTimebase?
+        guard CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: clock, timebaseOut: &tb) == noErr,
+              let tb else {
+            DiagLog.log("拼图 configure：host-clock controlTimebase 创建失败，退回图层默认时间线")
+            return
+        }
+        _ = CMTimebaseSetTime(tb, time: CMClockGetTime(clock))
+        _ = CMTimebaseSetRate(tb, rate: 1.0)
+        layer.controlTimebase = tb
+        controlTimebase = tb
+        DiagLog.log("拼图 configure：已设 host-clock controlTimebase（起点=当前 host time，rate=1.0）；入队 PTS 来源=videoOutput itemTime→hostTime 换算")
+    }
+
     // MARK: 配置 / 拆除
 
     /// 按槽位配置管线（已预热则自动 PiP 可直接触发）。结构未变时只同步焦点与自动标记，不重建。
     func configure(slots: [(player: AVPlayer, rect: CGRect)], canvas: CGSize, focusPlayer: AVPlayer?, autoStart: Bool) {
+        lastConfig = (slots: slots, canvas: canvas, focusPlayer: focusPlayer, autoStart: autoStart)
         let key = "\(Int(canvas.width))x\(Int(canvas.height))|" + slots.map {
             "\(ObjectIdentifier($0.player).hashValue)@\(Int($0.rect.minX)),\(Int($0.rect.minY)),\(Int($0.rect.width)),\(Int($0.rect.height))"
         }.joined(separator: ";")
-        if key == configKey, pipController != nil {
+        if key == configKey, pipController != nil || controllerPending {
             self.focusPlayer = focusPlayer
+            pendingAutoStart = autoStart
             if let c = pipController { PipAutoStartLog.apply(controller: c, enabled: autoStart, tag: "拼图") }
             return
         }
@@ -100,21 +153,46 @@ final class CompositePipEngine: NSObject {
         configKey = key
         canvasSize = canvas
         self.focusPlayer = focusPlayer
+        guard let layer = displayLayer else {
+            // 宿主视图还没挂载（backing layer 不存在）：存参数延后，attachHostLayer 时补跑
+            deferredConfig = (slots: slots, canvas: canvas, focusPlayer: focusPlayer, autoStart: autoStart)
+            DiagLog.log("拼图 configure：宿主层未挂载，延后配置（等 backing layer 挂载后补跑）slots=\(slots.count)")
+            return
+        }
         sources = slots.map { Source(player: $0.player, rect: $0.rect) }
         for s in sources { attach(s) }
         setupPoolAndFormat()
-        // v1.2.3：不再自设 host-clock controlTimebase，用图层默认时间线；入队 PTS 以 CACurrentMediaTime() 锚定
-        DiagLog.log("拼图 configure：controlTimebase 不设（图层默认时间线），PTS 锚点 CACurrentMediaTime")
+        // v1.2.6：官方时间基——host-clock controlTimebase（v1.2.3 起曾去掉，本版按官方示例恢复并固定口径）
+        setupControlTimebaseIfNeeded(layer)
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             DiagLog.log("拼图 configure：系统不支持 PiP，未建控制器 slots=\(slots.count)")
             return
         }
-        let contentSource = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
+        // v1.2.6：控制器延后创建——先让管线跑起来、首帧入队渲染后，tick 里再 createControllerIfNeeded
+        controllerPending = true
+        pendingAutoStart = autoStart
+        startLink()
+        DiagLog.log("拼图 configure 完成：管线已启动，控制器延后创建（等首帧入队）slots=\(slots.count) canvas=\(Int(canvas.width))x\(Int(canvas.height))")
+        onStateChange?()
+    }
+
+    /// 延后建控制器：首帧已入队、宿主表面已进 window 后才创建（tick 入队后调用），与官方示例时序一致。
+    /// 创建时点全量记日志：已入队帧数、layerReady、hostInWindow。
+    private func createControllerIfNeeded() {
+        guard controllerPending, pipController == nil, let layer = displayLayer else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            controllerPending = false
+            DiagLog.log("拼图 PiP 控制器创建：系统不支持 PiP，放弃")
+            return
+        }
+        controllerPending = false
+        let contentSource = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: layer, playbackDelegate: self)
         let ctrl = AVPictureInPictureController(contentSource: contentSource) // 非 failable（与 init(playerLayer:) 不同）
         pipController = ctrl
         ctrl.delegate = self
-        DiagLog.log("拼图 PiP 控制器创建：slots=\(slots.count) canvas=\(Int(canvas.width))x\(Int(canvas.height)) autoStart=\(autoStart) 控制器=\(ObjectIdentifier(ctrl))")
-        PipAutoStartLog.apply(controller: ctrl, enabled: autoStart, tag: "拼图")
+        let layerReady: Bool? = if #available(iOS 17.4, *) { layer.isReadyForDisplay } else { nil }
+        DiagLog.log("拼图 PiP 控制器创建（延后，首帧已入队）：slots=\(sources.count) canvas=\(Int(canvasSize.width))x\(Int(canvasSize.height)) autoStart=\(pendingAutoStart) 已入队帧数=\(framesEnqueued) layerReady=\(layerReady.map { "\($0)" } ?? "n/a") layerStatus=\(layer.status.rawValue) hostInWindow=\(hostInWindow) 控制器=\(ObjectIdentifier(ctrl))")
+        PipAutoStartLog.apply(controller: ctrl, enabled: pendingAutoStart, tag: "拼图")
         possibleObservation = ctrl.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] c, change in
             DiagLog.log("拼图 KVO：isPictureInPicturePossible → \(change.newValue ?? c.isPictureInPicturePossible)")
             DispatchQueue.main.async { self?.onStateChange?() }
@@ -123,7 +201,6 @@ final class CompositePipEngine: NSObject {
             DispatchQueue.main.async { self?.handleActiveChange() }
         }
         startPolling()
-        startLink()
         onStateChange?()
     }
 
@@ -142,13 +219,17 @@ final class CompositePipEngine: NSObject {
         if pipController != nil || !sources.isEmpty {
             DiagLog.log("拼图管线拆除：sources=\(sources.count) wasActive=\(wasActive) 累计入队=\(framesEnqueued) 帧")
         }
-        restoreHostViewOrder(reason: "管线拆除")
         framesEnqueued = 0
         firstFrameLogged = false
         lastFrameSummaryAt = 0
         lastPTSSeconds = nil
         lastSampleDuration = nil
         lastPausedAnswer = nil
+        controllerPending = false
+        deferredConfig = nil
+        lastComposedHostPTS = nil
+        lastEnqueuedPTS = nil
+        lastPTSSource = "无"
         stopPolling()
         displayLink?.invalidate(); displayLink = nil
         possibleObservation?.invalidate(); possibleObservation = nil
@@ -162,7 +243,7 @@ final class CompositePipEngine: NSObject {
         configKey = ""
         wasActive = false
         pendingTeardown = false
-        displayLayer.flush()
+        displayLayer?.flush()
     }
 
     private func handleActiveChange() {
@@ -202,72 +283,10 @@ final class CompositePipEngine: NSObject {
         guard p != lastPolledPossible || a != lastPolledActive else { return }
         let prevP = lastPolledPossible.map { "\($0)" } ?? "-"
         let prevA = lastPolledActive.map { "\($0)" } ?? "-"
-        let layerReady: Bool? = if #available(iOS 17.4, *) { displayLayer.isReadyForDisplay } else { nil }
-        DiagLog.log("拼图 轮询：possible \(prevP)→\(p) active \(prevA)→\(a) layerReady=\(layerReady.map { "\($0)" } ?? "n/a") layerBounds=\(Int(displayLayer.bounds.width))x\(Int(displayLayer.bounds.height)) layerInHierarchy=\(displayLayer.superlayer != nil) hostFrame=\(Int(hostFrame.width))x\(Int(hostFrame.height)) hostWindow=\(hostInWindow)")
+        let layerReady: Bool? = if #available(iOS 17.4, *) { displayLayer?.isReadyForDisplay } else { nil }
+        DiagLog.log("拼图 轮询：possible \(prevP)→\(p) active \(prevA)→\(a) layerReady=\(layerReady.map { "\($0)" } ?? "n/a") layerBounds=\(Int(displayLayer?.bounds.width ?? 0))x\(Int(displayLayer?.bounds.height ?? 0)) backingLayer=true hostFrame=\(Int(hostFrame.width))x\(Int(hostFrame.height)) hostWindow=\(hostInWindow)")
         lastPolledPossible = p
         lastPolledActive = a
-    }
-
-    // MARK: 宿主视图提层（嫌疑②：样本层被四格不透明播放器图层盖住时系统可能以 -1001 拒启，官方示例里样本层是最前面的可见画面。
-    // v1.2.4 的 bringSubviewToFront 是空操作：宿主视图被 SwiftUI 包裹层独占一层，真机日志 index 恒 0→0、父视图共 1 个子视图。
-    // v1.2.5 改真提层：start 前把宿主视图从当前父视图临时摘下、加到 key window 最顶层（frame 对齐窗口 bounds）；
-    // failedToStart 立刻放回原位；didStart 后保持不动（App 已退后台无妨），didStop/restore 时放回原位再让界面显示）
-
-    /// 当前 key window：优先宿主视图所在窗口，其次前台场景的 keyWindow
-    private func keyWindow() -> UIWindow? {
-        if let w = hostView?.window { return w }
-        for scene in UIApplication.shared.connectedScenes {
-            guard let ws = scene as? UIWindowScene,
-                  ws.activationState == .foregroundActive || ws.activationState == .foregroundInactive else { continue }
-            if let w = ws.keyWindow { return w }
-            if let w = ws.windows.first(where: { $0.isKeyWindow }) { return w }
-        }
-        return nil
-    }
-
-    /// 把宿主视图临时摘到 key window 最顶层并记日志；取不到 window 或原父视图为空时记日志并放弃提层（调用方照常 start，别崩）
-    private func raiseHostViewToFront() {
-        guard let hv = hostView else {
-            DiagLog.log("拼图 升层：hostView 为 nil，跳过提层")
-            return
-        }
-        if hostRaisedToFront {
-            DiagLog.log("拼图 升层：已提层，跳过")
-            return
-        }
-        guard let parent = hv.superview else {
-            DiagLog.log("拼图 升层：宿主视图无父视图（原父视图为空），跳过提层直接 start")
-            return
-        }
-        guard let window = keyWindow() else {
-            DiagLog.log("拼图 升层：取不到 key window，跳过提层直接 start")
-            return
-        }
-        hostOriginalSuperview = parent
-        hostOriginalIndex = parent.subviews.firstIndex(of: hv) ?? 0
-        window.addSubview(hv)
-        hv.frame = window.bounds
-        hostRaisedToFront = true
-        let idx = window.subviews.firstIndex(of: hv) ?? -1
-        DiagLog.log("拼图 升层：宿主视图已摘到 key window 最顶层 window子视图=\(window.subviews.count) 宿主index=\(idx)（原父视图子视图=\(parent.subviews.count) 原index=\(hostOriginalIndex)）")
-    }
-    /// 把宿主视图放回原父视图的原 index 并记日志；failedToStart / didStop / restoreUserInterface / 管线拆除时调用
-    private func restoreHostViewOrder(reason: String) {
-        guard hostRaisedToFront else { return }
-        hostRaisedToFront = false
-        guard let hv = hostView else {
-            DiagLog.log("拼图 降层：提层标记已复位，但 hostView 为 nil（\(reason)）")
-            hostOriginalSuperview = nil
-            return
-        }
-        guard let parent = hostOriginalSuperview else {
-            DiagLog.log("拼图 降层：原父视图已释放，宿主视图留在当前父视图（\(reason)）")
-            return
-        }
-        parent.insertSubview(hv, at: min(hostOriginalIndex, parent.subviews.count))
-        hostOriginalSuperview = nil
-        let idx = parent.subviews.firstIndex(of: hv) ?? -1
-        DiagLog.log("拼图 降层：宿主视图已放回原父视图原位（\(reason)）index=\(idx)/共\(parent.subviews.count) 个子视图")
     }
 
     // MARK: 手动启停
@@ -282,17 +301,13 @@ final class CompositePipEngine: NSObject {
             return
         }
         CellController.stopAnySinglePip() // 全局只许一个 PiP：先停单格那路
-        raiseHostViewToFront() // 启动瞬间让样本层成为最前面的可见画面（嫌疑②验证）
-        let layerReady: Bool? = if #available(iOS 17.4, *) { displayLayer.isReadyForDisplay } else { nil }
-        let hostIndexText: String = {
-            guard let hv = hostView, let parent = hv.superview, let idx = parent.subviews.firstIndex(of: hv) else { return "n/a" }
-            return "\(idx)/\(parent.subviews.count)"
-        }()
+        // v1.2.6：拼图表面已是可见主表面（backing layer），不再需要 v1.2.5 的提层 hack
+        let layerReady: Bool? = if #available(iOS 17.4, *) { displayLayer?.isReadyForDisplay } else { nil }
         let sampleDurationText: String = {
             guard let d = lastSampleDuration else { return "无" }
             return d.isValid ? "\(describeTime(d))s valid=true" : "\(describeTime(d)) valid=false"
         }()
-        DiagLog.log("拼图 start 全量状态：possible=\(ctrl.isPictureInPicturePossible) active=\(ctrl.isPictureInPictureActive) layerStatus=\(displayLayer.status.rawValue) layerError=\(displayLayer.error?.localizedDescription ?? "无") layerReady=\(layerReady.map { "\($0)" } ?? "n/a") 累计入队=\(framesEnqueued) lastPTS=\(lastPTSSeconds.map { String(format: "%.3f", $0) } ?? "无") lastSampleDuration=\(sampleDurationText) controlTimebase=\(displayLayer.controlTimebase != nil ? "已设" : "未设") hostHidden=\(hostView.map { "\($0.isHidden)" } ?? "hostView=nil") hostAlpha=\(hostView.map { String(format: "%.2f", $0.alpha) } ?? "hostView=nil") hostRaised=\(hostRaisedToFront) hostIndex=\(hostIndexText)")
+        DiagLog.log("拼图 start 全量状态：possible=\(ctrl.isPictureInPicturePossible) active=\(ctrl.isPictureInPictureActive) layerStatus=\(displayLayer.map { "\($0.status.rawValue)" } ?? "无层") layerError=\(displayLayer?.error?.localizedDescription ?? "无") layerReady=\(layerReady.map { "\($0)" } ?? "n/a") 累计入队=\(framesEnqueued) lastPTS=\(lastPTSSeconds.map { String(format: "%.3f", $0) } ?? "无") lastSampleDuration=\(sampleDurationText) controlTimebase=\(displayLayer?.controlTimebase != nil ? "已设" : "未设") hostHidden=\(hostView.map { "\($0.isHidden)" } ?? "hostView=nil") hostAlpha=\(hostView.map { String(format: "%.2f", $0.alpha) } ?? "hostView=nil") hostInWindow=\(hostInWindow) backingLayer=true")
         DiagLog.log("拼图 start：已调用 startPictureInPicture")
         ctrl.startPictureInPicture()
     }
@@ -347,7 +362,8 @@ final class CompositePipEngine: NSObject {
     }
 
     @objc private func tick() {
-        guard !sources.isEmpty, let pool = bufferPool, let fd = formatDescription else { return }
+        guard !sources.isEmpty, let pool = bufferPool, let fd = formatDescription,
+              let layer = displayLayer else { return }
         // 格子换片/切画质后 currentItem 变了：把 output 迁到新 item，旧帧作废
         for s in sources where s.player.currentItem !== s.attachedItem {
             if let old = s.attachedItem { old.remove(s.output) }
@@ -357,23 +373,26 @@ final class CompositePipEngine: NSObject {
             DiagLog.log("拼图 videoOutput 迁移到新 item：槽位(\(Int(s.rect.minX)),\(Int(s.rect.minY))) item=\(s.attachedItem == nil ? "nil" : "有")")
         }
         // 样本层状态只在变化时记（失败时带 error）
-        let layerStatus = displayLayer.status
+        let layerStatus = layer.status
         if layerStatus != lastLayerStatus {
             lastLayerStatus = layerStatus
             if layerStatus == .failed {
-                DiagLog.log("拼图 displayLayer status → failed：\(displayLayer.error?.localizedDescription ?? "无错误信息")")
+                DiagLog.log("拼图 displayLayer status → failed：\(layer.error?.localizedDescription ?? "无错误信息")")
             } else {
                 DiagLog.log("拼图 displayLayer status → \(layerStatus.rawValue)")
             }
         }
-        if displayLayer.status == .failed { displayLayer.flush(); return }
-        guard displayLayer.isReadyForMoreMediaData else { return }
+        if layer.status == .failed { layer.flush(); return }
+        guard layer.isReadyForMoreMediaData else { return }
         var out: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess,
               let out else { return }
         compose(into: out)
-        // PTS 以 CACurrentMediaTime() 单调时钟锚定，与图层默认时间线（未设 controlTimebase）一致
-        let pts = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 90000)
+        // v1.2.6：PTS 改用 compose 时由各源 videoOutput 的 itemTime→hostTime 换算值（与 host-clock controlTimebase 同一时钟），
+        // 不再用 tick 时刻的 CACurrentMediaTime 现盖；换算不可用时以 host clock 当前时间兜底，并强制单调递增
+        var pts = lastComposedHostPTS ?? CMClockGetTime(CMClockGetHostTimeClock())
+        if !pts.isValid || !pts.isNumeric { pts = CMClockGetTime(CMClockGetHostTimeClock()) }
+        if let last = lastEnqueuedPTS, pts <= last { pts = last + CMTime(value: 1, timescale: 30) }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 30),
             presentationTimeStamp: pts,
@@ -383,19 +402,22 @@ final class CompositePipEngine: NSObject {
                                                        formatDescription: fd, sampleTiming: &timing,
                                                        sampleBufferOut: &sb) == noErr,
               let sb else { return }
-        displayLayer.enqueue(sb)
+        layer.enqueue(sb)
         framesEnqueued += 1
+        lastEnqueuedPTS = pts
         lastPTSSeconds = pts.seconds
         lastSampleDuration = timing.duration
         if !firstFrameLogged {
             firstFrameLogged = true
-            DiagLog.log("拼图 首帧入队：canvas=\(Int(canvasSize.width))x\(Int(canvasSize.height)) sources=\(sources.count) pts=\(String(format: "%.3f", pts.seconds))")
+            DiagLog.log("拼图 首帧入队：canvas=\(Int(canvasSize.width))x\(Int(canvasSize.height)) sources=\(sources.count) pts=\(String(format: "%.3f", pts.seconds)) PTS来源=\(lastPTSSource)")
         }
+        // v1.2.6：首帧入队后才建控制器（官方示例时序）；后续帧此调用为无操作
+        createControllerIfNeeded()
         let now = CACurrentMediaTime()
         if lastFrameSummaryAt == 0 {
             lastFrameSummaryAt = now
         } else if now - lastFrameSummaryAt >= 5 {
-            DiagLog.log("拼图 帧汇总：累计入队 \(framesEnqueued) 帧，lastPTS=\(String(format: "%.3f", pts.seconds))，layerStatus=\(displayLayer.status.rawValue)，ready=\(displayLayer.isReadyForMoreMediaData)")
+            DiagLog.log("拼图 帧汇总：累计入队 \(framesEnqueued) 帧，lastPTS=\(String(format: "%.3f", pts.seconds))，layerStatus=\(layer.status.rawValue)，ready=\(layer.isReadyForMoreMediaData)")
             lastFrameSummaryAt = now
         }
     }
@@ -405,8 +427,17 @@ final class CompositePipEngine: NSObject {
         var canvas = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1))
             .cropped(to: CGRect(x: 0, y: 0, width: W, height: H))
         let host = CACurrentMediaTime()
+        // v1.2.6：顺带把本帧的 PTS 按官方口径换算出来——各源 videoOutput 的 itemTime→hostTime，
+        // 焦点源优先，其次任意可用源；都不可用则置 nil，tick 以 host clock 兜底
+        var focusHostPTS: CMTime?
+        var anyHostPTS: CMTime?
         for s in sources {
             let itemTime = s.output.itemTime(forHostTime: host)
+            let hostPTS = s.output.hostTime(forItemTime: itemTime)
+            if hostPTS.isValid && hostPTS.isNumeric {
+                if anyHostPTS == nil { anyHostPTS = hostPTS }
+                if s.player === focusPlayer { focusHostPTS = hostPTS }
+            }
             if s.output.hasNewPixelBuffer(forItemTime: itemTime),
                let pb = s.output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
                 s.lastBuffer = pb
@@ -422,6 +453,13 @@ final class CompositePipEngine: NSObject {
             img = img.transformed(by: CGAffineTransform(translationX: rect.midX - img.extent.midX,
                                                         y: rect.midY - img.extent.midY))
             canvas = img.cropped(to: rect).composited(over: canvas)
+        }
+        if let p = focusHostPTS ?? anyHostPTS {
+            lastComposedHostPTS = p
+            lastPTSSource = "itemTime→hostTime"
+        } else {
+            lastComposedHostPTS = nil
+            lastPTSSource = "host clock 兜底"
         }
         ciContext.render(canvas, to: out)
     }
@@ -529,35 +567,37 @@ extension CompositePipEngine: AVPictureInPictureControllerDelegate {
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         let e = error as NSError
         DiagLog.log("拼图 delegate failedToStart：\(error.localizedDescription)（domain=\(e.domain) code=\(e.code)）")
-        DispatchQueue.main.async { [weak self] in self?.restoreHostViewOrder(reason: "failedToStart") }
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DiagLog.log("拼图 delegate didStop")
-        DispatchQueue.main.async { [weak self] in
-            self?.restoreHostViewOrder(reason: "didStop")
-            self?.onStateChange?()
-        }
+        DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-        DiagLog.log("拼图 delegate restoreUserInterface 询问 → 先把宿主视图放回原位再回 true")
-        restoreHostViewOrder(reason: "restoreUserInterface")
+        DiagLog.log("拼图 delegate restoreUserInterface 询问 → 回 true")
         completionHandler(true)
     }
 }
 
-// MARK: 宿主视图：把合成层挂进播放页视图层级并跟随尺寸
+// MARK: 宿主视图（v1.2.6 按官方示例结构）：layerClass 即 AVSampleBufferDisplayLayer，
+// 显示层是本视图的 backing layer 本人；拼图模式下本视图就是网格区域的可见主表面
 
 final class CompositeHostView: UIView {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+    var sampleBufferLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
-        layer.addSublayer(CompositePipEngine.shared.displayLayer)
+        sampleBufferLayer.videoGravity = .resizeAspect // App 内显示用；PiP 渲染尺寸由样本格式描述决定
+        CompositePipEngine.shared.attachHostLayer(sampleBufferLayer)
         CompositePipEngine.shared.hostView = self
     }
     required init?(coder: NSCoder) { fatalError() }
     override func layoutSubviews() {
         super.layoutSubviews()
-        CompositePipEngine.shared.displayLayer.frame = bounds
+        CompositePipEngine.shared.noteHostFrame(bounds, inWindow: window != nil)
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
         CompositePipEngine.shared.noteHostFrame(bounds, inWindow: window != nil)
     }
 }

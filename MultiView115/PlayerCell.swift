@@ -31,6 +31,10 @@ final class CellController: NSObject, ObservableObject, Identifiable {
     private var pipActiveObserver: NSKeyValueObservation?
     /// 本格是否为自动画中画目标（由 AppState 按出声格→主格规则维护，全局只给一格开）
     private var pipAutoStartDesired = false
+    /// 本格最近一次拿到的 AVPlayerLayer（拼图模式销毁控制器后，切回单格模式按它重建）
+    private weak var pipLayer: AVPlayerLayer?
+    /// 拼图模式抑制标记：页面只留拼图一个控制器期间，setupPip 只存层、不建单格控制器
+    private var pipSuppressed = false
     /// 全局同一时间只允许一个 PiP：记录当前持有 PiP 的格子（弱引用）
     private static weak var pipOwner: CellController?
 
@@ -127,7 +131,9 @@ final class CellController: NSObject, ObservableObject, Identifiable {
     // MARK: 画中画（AVPictureInPictureController 绑定本格的 AVPlayerLayer；v1.2.2 起装 delegate 只记系统回调日志，状态仍靠 refreshPipState 读实际值维护）
     /// PlayerLayerView 拿到本格的 AVPlayerLayer 后调用；只建一次控制器
     func setupPip(layer: AVPlayerLayer) {
+        pipLayer = layer
         guard pipController == nil else { return }
+        guard !pipSuppressed else { return } // 拼图模式单控制器期间：只存层，不建
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             DiagLog.log("单格#\(index) setupPip：系统不支持 PiP，跳过")
             return
@@ -141,6 +147,24 @@ final class CellController: NSObject, ObservableObject, Identifiable {
         DiagLog.log("单格#\(index) PiP 控制器已创建 控制器=\(ObjectIdentifier(ctrl))，应用自动标记 canStart=\(pipAutoStartDesired)")
         PipAutoStartLog.apply(controller: ctrl, enabled: pipAutoStartDesired, tag: "单格#\(index)")
         refreshPipState()
+    }
+    /// 拼图模式（v1.2.6 按官方示例单控制器结构）：销毁本格单格控制器并抑制重建，页面只留拼图那一个控制器
+    func suppressPip() {
+        pipSuppressed = true
+        guard let ctrl = pipController else { return }
+        DiagLog.log("单格#\(index) 控制器销毁（拼图模式单控制器）：控制器=\(ObjectIdentifier(ctrl)) active=\(ctrl.isPictureInPictureActive)")
+        if ctrl.isPictureInPictureActive { ctrl.stopPictureInPicture() }
+        pipPossibleObserver?.invalidate(); pipPossibleObserver = nil
+        pipActiveObserver?.invalidate(); pipActiveObserver = nil
+        pipController = nil
+        isPipPossible = false
+        isPipActive = false
+        if CellController.pipOwner === self { CellController.pipOwner = nil }
+    }
+    /// 切回单格模式：解除抑制并按现有路径重建控制器（层还活着立刻建；层已随视图销毁则等 PlayerLayerView 回调 setupPip）
+    func enablePip() {
+        pipSuppressed = false
+        if pipController == nil, let layer = pipLayer { setupPip(layer: layer) }
     }
     /// 设置本格是否为自动画中画目标：上滑回主屏/切到其他 App 时目标格自动弹画中画（系统「自动开启画中画」开时生效）
     func setPipAutoStart(_ enabled: Bool) {
