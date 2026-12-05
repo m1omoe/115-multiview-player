@@ -433,7 +433,7 @@ final class CompositePipEngine: NSObject {
         var anyHostPTS: CMTime?
         for s in sources {
             let itemTime = s.output.itemTime(forHostTime: host)
-            let hostPTS = s.output.hostTime(forItemTime: itemTime)
+            let hostPTS = s.player.hostTime(forItemTime: itemTime)
             if hostPTS.isValid && hostPTS.isNumeric {
                 if anyHostPTS == nil { anyHostPTS = hostPTS }
                 if s.player === focusPlayer { focusHostPTS = hostPTS }
