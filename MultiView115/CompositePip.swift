@@ -1,0 +1,295 @@
+import SwiftUI
+import AVKit
+import AVFoundation
+import CoreImage
+import CoreMedia
+import CoreVideo
+import QuartzCore
+
+/// 四合一拼图画中画引擎：iOS 全局同时只允许一个 PiP 窗口，多格想切出去都看得见，
+/// 只能先把各格帧级拼成一张画布，喂给一路 AVSampleBufferDisplayLayer 型 PiP。
+/// 管线：每格 AVPlayerItem 挂 AVPlayerItemVideoOutput 取帧 → CIContext 按布局槽位
+/// 等比填充拼图 → CMSampleBuffer 喂 displayLayer。音频仍走原出声格 player，本层不带音频；
+/// PiP 期间源 players 保持播放不暂停（setPlaying 只转发播放/暂停意图）。
+final class CompositePipEngine: NSObject {
+    static let shared = CompositePipEngine()
+
+    /// PiP 内容层：必须挂进视图层级（播放页的 CompositeLayerView 负责），否则 PiP 无法启动
+    let displayLayer = AVSampleBufferDisplayLayer()
+
+    /// 可能/活跃状态变化（主队列回调）
+    var onStateChange: (() -> Void)?
+    /// 一次 PiP 会话结束且管线已拆除（主队列回调）：AppState 据此按当前模式重新路由
+    var onSessionEnded: (() -> Void)?
+    /// PiP 侧播放/暂停意图（主队列回调）：AppState 同步各格 isPausedByUser 标记
+    var onSetPlaying: ((Bool) -> Void)?
+
+    private(set) var pipController: AVPictureInPictureController?
+    var isActive: Bool { pipController?.isPictureInPictureActive ?? false }
+    var isPossible: Bool { pipController?.isPictureInPicturePossible ?? false }
+
+    private final class Source {
+        let player: AVPlayer
+        let rect: CGRect // 画布内槽位（左上原点、y 向下，与屏幕布局一致）
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+        ])
+        weak var attachedItem: AVPlayerItem?
+        var lastBuffer: CVPixelBuffer?
+        init(player: AVPlayer, rect: CGRect) { self.player = player; self.rect = rect }
+    }
+
+    private var sources: [Source] = []
+    private weak var focusPlayer: AVPlayer?
+    private var canvasSize = CGSize(width: 1280, height: 720)
+    private var configKey = ""
+    private var displayLink: CADisplayLink?
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var bufferPool: CVPixelBufferPool?
+    private var formatDescription: CMVideoFormatDescription?
+    private var possibleObservation: NSKeyValueObservation?
+    private var activeObservation: NSKeyValueObservation?
+    private var wasActive = false
+    private var pendingTeardown = false
+
+    private override init() { super.init() }
+
+    // MARK: 配置 / 拆除
+
+    /// 按槽位配置管线（已预热则自动 PiP 可直接触发）。结构未变时只同步焦点与自动标记，不重建。
+    func configure(slots: [(player: AVPlayer, rect: CGRect)], canvas: CGSize, focusPlayer: AVPlayer?, autoStart: Bool) {
+        let key = "\(Int(canvas.width))x\(Int(canvas.height))|" + slots.map {
+            "\(ObjectIdentifier($0.player).hashValue)@\(Int($0.rect.minX)),\(Int($0.rect.minY)),\(Int($0.rect.width)),\(Int($0.rect.height))"
+        }.joined(separator: ";")
+        if key == configKey, pipController != nil {
+            self.focusPlayer = focusPlayer
+            if let c = pipController { PipAutoStart.applyPipAutoStart(controller: c, enabled: autoStart) }
+            return
+        }
+        teardownPipeline()
+        configKey = key
+        canvasSize = canvas
+        self.focusPlayer = focusPlayer
+        sources = slots.map { Source(player: $0.player, rect: $0.rect) }
+        for s in sources { attach(s) }
+        setupPoolAndFormat()
+        setupTimebaseIfNeeded()
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        let contentSource = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
+        let ctrl = AVPictureInPictureController(contentSource: contentSource) // 非 failable（与 init(playerLayer:) 不同）
+        pipController = ctrl
+        PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: autoStart)
+        possibleObservation = ctrl.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.onStateChange?() }
+        }
+        activeObservation = ctrl.observe(\.isPictureInPictureActive, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.handleActiveChange() }
+        }
+        startLink()
+        onStateChange?()
+    }
+
+    /// 模式切走/总开关关/参与格不足时拆除。正在 PiP 的不强退：只关自动标记，会话结束再拆。
+    func teardown() {
+        if isActive {
+            if let c = pipController { PipAutoStart.applyPipAutoStart(controller: c, enabled: false) }
+            pendingTeardown = true
+            return
+        }
+        teardownPipeline()
+        onStateChange?()
+    }
+
+    private func teardownPipeline() {
+        displayLink?.invalidate(); displayLink = nil
+        possibleObservation?.invalidate(); possibleObservation = nil
+        activeObservation?.invalidate(); activeObservation = nil
+        if let c = pipController, c.isPictureInPictureActive { c.stopPictureInPicture() }
+        pipController = nil
+        for s in sources { detach(s) }
+        sources = []
+        bufferPool = nil
+        formatDescription = nil
+        configKey = ""
+        wasActive = false
+        pendingTeardown = false
+        displayLayer.flush()
+    }
+
+    private func handleActiveChange() {
+        if isActive { wasActive = true }
+        onStateChange?()
+        guard !isActive, wasActive else { return }
+        wasActive = false
+        // 会话结束：跳出 KVO 回调再干净拆除，随后通知 AppState 按当前模式重新路由
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.teardownPipeline()
+            self.onStateChange?()
+            self.onSessionEnded?()
+        }
+    }
+
+    // MARK: 手动启停
+
+    func start() {
+        guard let ctrl = pipController, ctrl.isPictureInPicturePossible else { return }
+        CellController.stopAnySinglePip() // 全局只许一个 PiP：先停单格那路
+        ctrl.startPictureInPicture()
+    }
+    func stop() { pipController?.stopPictureInPicture() }
+    func stopIfActive() { if isActive { stop() } }
+
+    // MARK: 源帧接入
+
+    private func attach(_ s: Source) {
+        s.attachedItem = s.player.currentItem
+        s.lastBuffer = nil
+        if let item = s.attachedItem { item.add(s.output) }
+    }
+    private func detach(_ s: Source) {
+        if let item = s.attachedItem { item.remove(s.output) }
+        s.attachedItem = nil
+        s.lastBuffer = nil
+    }
+
+    private func setupPoolAndFormat() {
+        bufferPool = nil; formatDescription = nil
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+            kCVPixelBufferWidthKey as String: Int(canvasSize.width),
+            kCVPixelBufferHeightKey as String: Int(canvasSize.height),
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ]
+        var pool: CVPixelBufferPool?
+        guard CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool) == kCVReturnSuccess,
+              let pool else { return }
+        bufferPool = pool
+        var pb: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) == kCVReturnSuccess,
+              let pb else { return }
+        var fd: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescriptionOut: &fd) == noErr,
+              let fd else { return }
+        formatDescription = fd
+    }
+
+    private func setupTimebaseIfNeeded() {
+        guard displayLayer.controlTimebase == nil else { return }
+        var tb: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb) == noErr,
+           let tb {
+            CMTimebaseSetTime(tb, time: .zero)
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+        }
+    }
+
+    private func startLink() {
+        guard displayLink == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(tick))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    @objc private func tick() {
+        guard !sources.isEmpty, let pool = bufferPool, let fd = formatDescription else { return }
+        // 格子换片/切画质后 currentItem 变了：把 output 迁到新 item，旧帧作废
+        for s in sources where s.player.currentItem !== s.attachedItem {
+            if let old = s.attachedItem { old.remove(s.output) }
+            s.attachedItem = s.player.currentItem
+            s.lastBuffer = nil
+            if let item = s.attachedItem { item.add(s.output) }
+        }
+        if displayLayer.status == .failed { displayLayer.flush(); return }
+        guard displayLayer.isReadyForMoreMediaData else { return }
+        var out: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess,
+              let out else { return }
+        compose(into: out)
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid)
+        var sb: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: out,
+                                                       formatDescription: fd, sampleTiming: &timing,
+                                                       sampleBufferOut: &sb) == noErr,
+              let sb else { return }
+        displayLayer.enqueue(sb)
+    }
+
+    private func compose(into out: CVPixelBuffer) {
+        let W = canvasSize.width, H = canvasSize.height
+        var canvas = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1))
+            .cropped(to: CGRect(x: 0, y: 0, width: W, height: H))
+        let host = CACurrentMediaTime()
+        for s in sources {
+            let itemTime = s.output.itemTime(forHostTime: host)
+            if s.output.hasNewPixelBuffer(forItemTime: itemTime),
+               let pb = s.output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
+                s.lastBuffer = pb
+            }
+            guard let pb = s.lastBuffer else { continue } // 无帧的格留黑
+            // 槽位是左上原点（y 向下），CI 是左下原点：翻 y
+            let rect = CGRect(x: s.rect.minX, y: H - s.rect.maxY, width: s.rect.width, height: s.rect.height)
+            var img = CIImage(cvPixelBuffer: pb)
+            let iw = img.extent.width, ih = img.extent.height
+            guard iw > 0, ih > 0 else { continue }
+            let scale = max(rect.width / iw, rect.height / ih) // 等比填充槽位（与屏幕填充口径一致）
+            img = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            img = img.transformed(by: CGAffineTransform(translationX: rect.midX - img.extent.midX,
+                                                        y: rect.midY - img.extent.midY))
+            canvas = img.cropped(to: rect).composited(over: canvas)
+        }
+        ciContext.render(canvas, to: out)
+    }
+}
+
+// MARK: 样本缓冲 PiP 播放委托：播放意图转发给各源 player，时间范围/暂停态看焦点格
+
+extension CompositePipEngine: AVPictureInPictureSampleBufferPlaybackDelegate {
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+        for s in sources { if playing { s.player.play() } else { s.player.pause() } }
+        DispatchQueue.main.async { [weak self] in self?.onSetPlaying?(playing) }
+    }
+    func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        if let item = focusPlayer?.currentItem {
+            let d = item.duration
+            if d.isNumeric && !d.isIndefinite && d.seconds > 0 {
+                return CMTimeRange(start: .zero, duration: d)
+            }
+        }
+        return CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity) // 直播式（HLS 时长不定）
+    }
+    func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        if let fp = focusPlayer { return fp.timeControlStatus != .playing }
+        return sources.allSatisfy { $0.player.timeControlStatus != .playing }
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
+        guard let fp = focusPlayer, fp.currentItem != nil else { completionHandler(); return }
+        fp.seek(to: fp.currentTime() + skipInterval, toleranceBefore: .zero, toleranceAfter: .zero) { _ in completionHandler() }
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+}
+
+// MARK: 宿主视图：把合成层挂进播放页视图层级并跟随尺寸
+
+final class CompositeHostView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        layer.addSublayer(CompositePipEngine.shared.displayLayer)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CompositePipEngine.shared.displayLayer.frame = bounds
+    }
+}
+
+struct CompositeLayerView: UIViewRepresentable {
+    func makeUIView(context: Context) -> CompositeHostView { CompositeHostView(frame: .zero) }
+    func updateUIView(_ view: CompositeHostView, context: Context) {}
+}

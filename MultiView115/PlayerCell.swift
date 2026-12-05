@@ -156,11 +156,14 @@ final class CellController: ObservableObject, Identifiable {
     }
     func startPip() {
         guard let ctrl = pipController, ctrl.isPictureInPicturePossible else { return }
+        CompositePipEngine.shared.stopIfActive() // 全局只许一个 PiP：先停拼图那路
         if let owner = CellController.pipOwner, owner !== self { owner.stopPip() }
         CellController.pipOwner = self
         ctrl.startPictureInPicture()
         isPipActive = true // 先乐观标记，下一次 refreshPipState 以实际状态校正
     }
+    /// 停掉任意一格的单格 PiP（拼图 PiP 启动前调用，保证全局只有一个 PiP）
+    static func stopAnySinglePip() { pipOwner?.stopPip() }
     func stopPip() {
         pipController?.stopPictureInPicture()
         isPipActive = false

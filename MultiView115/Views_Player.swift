@@ -10,6 +10,7 @@ struct PlayerView: View {
             GeometryReader { geo in
                 ZStack {
                     Color.black.ignoresSafeArea()
+                    CompositeLayerView() // 拼图 PiP 的样本缓冲层宿主（被格子盖住，仅供 PiP 取流）
                     layoutContent(size: geo.size)
                 }
             }
@@ -253,9 +254,16 @@ struct CellView: View {
             }
             ctrl("arrow.clockwise") { Task { await app.replaceCell(cell) } }
             if app.settings.pipEnabled {
-                ctrl(cell.isPipActive ? "pip.exit" : "pip.enter", active: cell.isPipActive) { cell.togglePip() }
-                    .disabled(!cell.isPipPossible && !cell.isPipActive)
-                    .opacity(!cell.isPipPossible && !cell.isPipActive ? 0.35 : 1)
+                if app.compositePipApplicable || app.compositePipActive {
+                    // 拼图模式：任意格的画中画按钮都启停拼图 PiP
+                    ctrl(app.compositePipActive ? "pip.exit" : "pip.enter", active: app.compositePipActive) { app.toggleCompositePip() }
+                        .disabled(!app.compositePipPossible && !app.compositePipActive)
+                        .opacity(!app.compositePipPossible && !app.compositePipActive ? 0.35 : 1)
+                } else {
+                    ctrl(cell.isPipActive ? "pip.exit" : "pip.enter", active: cell.isPipActive) { cell.togglePip() }
+                        .disabled(!cell.isPipPossible && !cell.isPipActive)
+                        .opacity(!cell.isPipPossible && !cell.isPipActive ? 0.35 : 1)
+                }
             }
             moreMenu
         }

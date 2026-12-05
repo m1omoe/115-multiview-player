@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import WebKit
+import AVFoundation
 
 @MainActor
 final class AppState: ObservableObject {
@@ -16,6 +17,10 @@ final class AppState: ObservableObject {
     let api = API115.shared
     @Published var cells: [CellController] = (0..<12).map { CellController(index: $0) }
     @Published var focusIndex: Int? = nil
+    /// 拼图 PiP 状态（由 CompositePipEngine 回调同步，供格子菜单按钮显示）
+    @Published var compositePipPossible = false
+    @Published var compositePipActive = false
+    private var lastAudioIndex = 0
     @Published var sameFolder: (cid: String, path: String)? = nil
     @Published var favoritePlayFolderId: String? = nil
 
@@ -35,6 +40,23 @@ final class AppState: ObservableObject {
         for cell in cells {
             cell.onEnded = { [weak self] c in Task { await self?.handleEnded(c) } }
             cell.onFailed = { [weak self] c, msg in Task { await self?.handleFailed(c, msg) } }
+        }
+        let engine = CompositePipEngine.shared
+        engine.onStateChange = { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.compositePipPossible = engine.isPossible
+                self.compositePipActive = engine.isActive
+            }
+        }
+        engine.onSessionEnded = { [weak self] in
+            Task { @MainActor in self?.updateAudio() }
+        }
+        engine.onSetPlaying = { [weak self] playing in
+            Task { @MainActor in
+                guard let self else { return }
+                for cell in self.visibleCells where cell.item != nil { cell.isPausedByUser = !playing }
+            }
         }
     }
 
@@ -56,6 +78,7 @@ final class AppState: ObservableObject {
         WKCookieCleaner.clearAll()
         isLoggedIn = false
         accountId = ""
+        CompositePipEngine.shared.teardown()
         for c in cells { c.stop() }
     }
 
@@ -87,7 +110,8 @@ final class AppState: ObservableObject {
             audioIdx = f
         } else { audioIdx = 0 }
         for (i, cell) in visibleCells.enumerated() { cell.setMuted(i != audioIdx) }
-        updatePipAutoTarget(audioIdx: audioIdx)
+        lastAudioIndex = audioIdx
+        updatePipRouting(audioIdx: audioIdx)
     }
     /// 自动画中画只给一格开：优先出声格（有内容时），否则主格中正在播的格，再否则任意正在播的格；
     /// 焦点/出声/布局/加载变化都走 updateAudio，这里随之迁移
@@ -103,6 +127,77 @@ final class AppState: ObservableObject {
             }
         }
         for (i, cell) in visibleCells.enumerated() { cell.setPipAutoStart(i == target) }
+    }
+
+    // MARK: 画中画路由（单格 / 拼图互斥，全局只许一个 PiP）
+    /// 拼图路适用条件：总开关开 + 拼图模式 + 非放大态 + 有内容的格 ≥2（不足 2 格自动退化单格行为）
+    var compositePipApplicable: Bool {
+        settings.pipEnabled && settings.pipMode == .mosaic && focusIndex == nil
+            && visibleCells.filter { $0.item != nil }.count >= 2
+    }
+    private func updatePipRouting(audioIdx: Int) {
+        let engine = CompositePipEngine.shared
+        if engine.isActive { return } // 拼图会话进行中不动管线，会话结束回调会重新路由
+        if compositePipApplicable {
+            for cell in visibleCells { cell.setPipAutoStart(false) } // 单格自动标记全关，避免两路抢
+            let (canvas, slots) = compositeLayout()
+            engine.configure(slots: slots, canvas: canvas, focusPlayer: compositeFocusPlayer(), autoStart: true)
+        } else {
+            engine.teardown()
+            updatePipAutoTarget(audioIdx: audioIdx)
+        }
+    }
+    /// 拼图 PiP 的焦点 player（时间范围/快退快进看它）：出声格优先，否则正在播的格，再否则第一个有内容的格
+    private func compositeFocusPlayer() -> AVPlayer? {
+        if visibleCells.indices.contains(lastAudioIndex), visibleCells[lastAudioIndex].item != nil {
+            return visibleCells[lastAudioIndex].player
+        }
+        if let c = visibleCells.first(where: { $0.item != nil && $0.isPlayingNow }) { return c.player }
+        return visibleCells.first(where: { $0.item != nil })?.player
+    }
+    /// 拼图画布与槽位：几何与播放页横屏布局一致（画布恒横屏）；≤4 格 720p，更多 1080p
+    private func compositeLayout() -> (canvas: CGSize, slots: [(player: AVPlayer, rect: CGRect)]) {
+        let cells = visibleCells
+        let canvas: CGSize = cells.count <= 4 ? CGSize(width: 1280, height: 720) : CGSize(width: 1920, height: 1080)
+        let W = canvas.width, H = canvas.height
+        let gap: CGFloat = 4
+        func slot(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+            CGRect(x: x + gap / 2, y: y + gap / 2, width: max(1, w - gap), height: max(1, h - gap))
+        }
+        var rects: [CGRect] = []
+        switch settings.layoutMode {
+        case .grid:
+            let dims: (Int, Int)
+            switch cells.count {
+            case 2: dims = (2, 1); case 4: dims = (2, 2); case 6: dims = (3, 2)
+            case 9: dims = (3, 3); case 12: dims = (4, 3); default: dims = (2, 2)
+            }
+            let cw = W / CGFloat(dims.0), ch = H / CGFloat(dims.1)
+            for i in 0..<cells.count { rects.append(slot(CGFloat(i % dims.0) * cw, CGFloat(i / dims.0) * ch, cw, ch)) }
+        case .main2, .main5:
+            let smallCount = settings.layoutMode == .main2 ? 2 : 5
+            let mainW = W * 0.66
+            rects.append(slot(0, 0, mainW, H))
+            let sh = H / CGFloat(smallCount)
+            for i in 0..<smallCount { rects.append(slot(mainW, CGFloat(i) * sh, W - mainW, sh)) }
+        case .mainDual:
+            let leftW = W * 0.68
+            rects.append(slot(0, 0, leftW, H / 2))
+            rects.append(slot(0, H / 2, leftW, H / 2))
+            let n = max(1, cells.count - 2)
+            let sh = H / CGFloat(n)
+            for i in 0..<n { rects.append(slot(leftW, CGFloat(i) * sh, W - leftW, sh)) }
+        }
+        var slots: [(player: AVPlayer, rect: CGRect)] = []
+        for (i, cell) in cells.enumerated() where cell.item != nil {
+            if i < rects.count { slots.append((player: cell.player, rect: rects[i])) }
+        }
+        return (canvas, slots)
+    }
+    /// 格子菜单的画中画按钮（拼图模式）：未开则开（引擎内部先停单格 PiP），已开则关
+    func toggleCompositePip() {
+        let engine = CompositePipEngine.shared
+        if engine.isActive { engine.stop() } else { engine.start() }
     }
     func setAudioSource(_ index: Int) {
         updateSettings { $0.audioSourceIndex = ($0.audioSourceIndex == index) ? -1 : index }
