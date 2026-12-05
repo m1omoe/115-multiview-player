@@ -183,7 +183,8 @@ final class CompositePipEngine: NSObject {
         guard p != lastPolledPossible || a != lastPolledActive else { return }
         let prevP = lastPolledPossible.map { "\($0)" } ?? "-"
         let prevA = lastPolledActive.map { "\($0)" } ?? "-"
-        DiagLog.log("拼图 轮询：possible \(prevP)→\(p) active \(prevA)→\(a) layerReady=\(displayLayer.isReadyForDisplay) layerBounds=\(Int(displayLayer.bounds.width))x\(Int(displayLayer.bounds.height)) layerInHierarchy=\(displayLayer.superlayer != nil) hostFrame=\(Int(hostFrame.width))x\(Int(hostFrame.height)) hostWindow=\(hostInWindow)")
+        let layerReady: Bool? = if #available(iOS 17.4, *) { displayLayer.isReadyForDisplay } else { nil }
+        DiagLog.log("拼图 轮询：possible \(prevP)→\(p) active \(prevA)→\(a) layerReady=\(layerReady.map { "\($0)" } ?? "n/a") layerBounds=\(Int(displayLayer.bounds.width))x\(Int(displayLayer.bounds.height)) layerInHierarchy=\(displayLayer.superlayer != nil) hostFrame=\(Int(hostFrame.width))x\(Int(hostFrame.height)) hostWindow=\(hostInWindow)")
         lastPolledPossible = p
         lastPolledActive = a
     }
