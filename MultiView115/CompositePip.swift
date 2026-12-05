@@ -55,7 +55,7 @@ final class CompositePipEngine: NSObject {
     private var framesEnqueued = 0
     private var firstFrameLogged = false
     private var lastFrameSummaryAt: CFTimeInterval = 0
-    private var lastLayerStatus: AVSampleBufferDisplayLayer.Status = .unknown
+    private var lastLayerStatus: AVQueuedSampleBufferRenderingStatus = .unknown
 
     private override init() { super.init() }
 
