@@ -246,16 +246,52 @@ final class AppState: ObservableObject {
         }
         DiagLog.log("PiP 兜底[\(reason)]：所有候选格都未能启动单格 PiP")
     }
-    /// scenePhase 变化（ContentView 转发）：记日志；切后台时若应走拼图却不可用，兜底单格启动
+    private func tcsText(_ player: AVPlayer?) -> String {
+        guard let player else { return "无" }
+        switch player.timeControlStatus {
+        case .playing: return "playing"
+        case .paused: return "paused"
+        case .waitingToPlayAtSpecifiedRate: return "waiting"
+        @unknown default: return "unknown"
+        }
+    }
+    /// scenePhase 变化（ContentView 转发）：每次先记全决策上下文；
+    /// v1.2.2 起调起时机改到 → inactive（上滑切出正经过这一拍）：无任一路 PiP 在开时按当前路由主动调 start。
+    /// 已 active 的不重复调；startPictureInPicture 对已启动/启动中的控制器是幂等无操作，与系统自动标记重复触发无害（日志观察）。
     func handleScenePhase(_ phase: ScenePhase) {
-        DiagLog.log("scenePhase → \(phase)")
-        guard phase == .background else { return }
-        guard settings.pipEnabled else { return }
         let engine = CompositePipEngine.shared
-        if engine.isActive || visibleCells.contains(where: { $0.isPipActive }) { return }
-        if compositePipApplicable && !engine.isPossible {
-            DiagLog.log("PiP 切后台检查：应走拼图但拼图不可用，兜底单格")
-            startSinglePipFallback(reason: "切后台自动")
+        let anySingleActive = visibleCells.contains { $0.isPipActive }
+        let focusIdx = visibleCells.indices.contains(lastAudioIndex) ? lastAudioIndex : (focusIndex ?? 0)
+        let focusPlayer = visibleCells.indices.contains(focusIdx) ? visibleCells[focusIdx].player : nil
+        let route = !settings.pipEnabled ? "全关" : (compositePipApplicable ? "拼图" : "单格")
+        DiagLog.log("handleScenePhase：phase=\(phase) 路由=\(route) pipEnabled=\(settings.pipEnabled) 拼图possible=\(engine.isPossible) 拼图active=\(engine.isActive) 单格active=\(anySingleActive) 焦点格#\(focusIdx) rate=\(focusPlayer?.rate ?? -1) timeControlStatus=\(tcsText(focusPlayer))")
+        guard phase == .inactive else {
+            if phase == .background {
+                DiagLog.log("handleScenePhase：phase=background 不再主动调起（调起时机为 inactive），跳过")
+            }
+            return
+        }
+        guard settings.pipEnabled else {
+            DiagLog.log("handleScenePhase：pipEnabled=false，跳过主动调起")
+            return
+        }
+        if engine.isActive || anySingleActive {
+            DiagLog.log("handleScenePhase：已有 PiP active，跳过主动调起（防重复调起）")
+            return
+        }
+        if compositePipApplicable {
+            if engine.isPossible {
+                DiagLog.log("handleScenePhase：主动调起前（拼图）possible=\(engine.isPossible) active=\(engine.isActive)")
+                engine.start()
+                DiagLog.log("handleScenePhase：主动调起后（拼图）active=\(engine.isActive)")
+            } else {
+                DiagLog.log("handleScenePhase：拼图 applicable 但 possible=false，改走单格兜底调起")
+                startSinglePipFallback(reason: "inactive主动调起")
+            }
+        } else {
+            DiagLog.log("handleScenePhase：主动调起前（单格）路由=\(route)")
+            startSinglePipFallback(reason: "inactive主动调起")
+            DiagLog.log("handleScenePhase：主动调起后（单格）单格active=\(visibleCells.contains { $0.isPipActive })")
         }
     }
     func setAudioSource(_ index: Int) {

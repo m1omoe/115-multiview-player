@@ -56,6 +56,17 @@ final class CompositePipEngine: NSObject {
     private var firstFrameLogged = false
     private var lastFrameSummaryAt: CFTimeInterval = 0
     private var lastLayerStatus: AVQueuedSampleBufferRenderingStatus = .unknown
+    // v1.2.2 诊断：possible/active 改每秒轮询记变化（KVO 在真机上疑似没生效，不再只靠它）
+    private var pollTimer: Timer?
+    private var lastPolledPossible: Bool?
+    private var lastPolledActive: Bool?
+    /// 宿主视图上报的 frame 与是否在窗口里（轮询日志用；CALayer 无公开 window 属性，看宿主视图的）
+    private(set) var hostFrame: CGRect = .zero
+    private(set) var hostInWindow = false
+    func noteHostFrame(_ frame: CGRect, inWindow: Bool) {
+        hostFrame = frame
+        hostInWindow = inWindow
+    }
 
     private override init() { super.init() }
 
@@ -68,7 +79,7 @@ final class CompositePipEngine: NSObject {
         }.joined(separator: ";")
         if key == configKey, pipController != nil {
             self.focusPlayer = focusPlayer
-            if let c = pipController { PipAutoStart.applyPipAutoStart(controller: c, enabled: autoStart) }
+            if let c = pipController { PipAutoStartLog.apply(controller: c, enabled: autoStart, tag: "拼图") }
             return
         }
         teardownPipeline()
@@ -86,8 +97,9 @@ final class CompositePipEngine: NSObject {
         let contentSource = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
         let ctrl = AVPictureInPictureController(contentSource: contentSource) // 非 failable（与 init(playerLayer:) 不同）
         pipController = ctrl
-        PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: autoStart)
-        DiagLog.log("拼图 PiP 控制器创建：slots=\(slots.count) canvas=\(Int(canvas.width))x\(Int(canvas.height)) autoStart=\(autoStart)")
+        ctrl.delegate = self
+        DiagLog.log("拼图 PiP 控制器创建：slots=\(slots.count) canvas=\(Int(canvas.width))x\(Int(canvas.height)) autoStart=\(autoStart) 控制器=\(ObjectIdentifier(ctrl))")
+        PipAutoStartLog.apply(controller: ctrl, enabled: autoStart, tag: "拼图")
         possibleObservation = ctrl.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] c, change in
             DiagLog.log("拼图 KVO：isPictureInPicturePossible → \(change.newValue ?? c.isPictureInPicturePossible)")
             DispatchQueue.main.async { self?.onStateChange?() }
@@ -95,6 +107,7 @@ final class CompositePipEngine: NSObject {
         activeObservation = ctrl.observe(\.isPictureInPictureActive, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.handleActiveChange() }
         }
+        startPolling()
         startLink()
         onStateChange?()
     }
@@ -102,7 +115,7 @@ final class CompositePipEngine: NSObject {
     /// 模式切走/总开关关/参与格不足时拆除。正在 PiP 的不强退：只关自动标记，会话结束再拆。
     func teardown() {
         if isActive {
-            if let c = pipController { PipAutoStart.applyPipAutoStart(controller: c, enabled: false) }
+            if let c = pipController { PipAutoStartLog.apply(controller: c, enabled: false, tag: "拼图") }
             pendingTeardown = true
             return
         }
@@ -117,6 +130,7 @@ final class CompositePipEngine: NSObject {
         framesEnqueued = 0
         firstFrameLogged = false
         lastFrameSummaryAt = 0
+        stopPolling()
         displayLink?.invalidate(); displayLink = nil
         possibleObservation?.invalidate(); possibleObservation = nil
         activeObservation?.invalidate(); activeObservation = nil
@@ -145,6 +159,33 @@ final class CompositePipEngine: NSObject {
             self.onStateChange?()
             self.onSessionEnded?()
         }
+    }
+
+    // MARK: 状态轮询（v1.2.2 诊断：每秒读一次控制器实际值，变化才记；同时记样本层与宿主视图状态）
+
+    private func startPolling() {
+        pollTimer?.invalidate()
+        lastPolledPossible = nil
+        lastPolledActive = nil
+        pollTick() // 先播种一次当前值
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in self?.pollTick() }
+    }
+    private func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        lastPolledPossible = nil
+        lastPolledActive = nil
+    }
+    private func pollTick() {
+        guard let ctrl = pipController else { return }
+        let p = ctrl.isPictureInPicturePossible
+        let a = ctrl.isPictureInPictureActive
+        guard p != lastPolledPossible || a != lastPolledActive else { return }
+        let prevP = lastPolledPossible.map { "\($0)" } ?? "-"
+        let prevA = lastPolledActive.map { "\($0)" } ?? "-"
+        DiagLog.log("拼图 轮询：possible \(prevP)→\(p) active \(prevA)→\(a) layerReady=\(displayLayer.isReadyForDisplay) layerBounds=\(Int(displayLayer.bounds.width))x\(Int(displayLayer.bounds.height)) layerInHierarchy=\(displayLayer.superlayer != nil) hostFrame=\(Int(hostFrame.width))x\(Int(hostFrame.height)) hostWindow=\(hostInWindow)")
+        lastPolledPossible = p
+        lastPolledActive = a
     }
 
     // MARK: 手动启停
@@ -327,6 +368,30 @@ extension CompositePipEngine: AVPictureInPictureSampleBufferPlaybackDelegate {
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
 }
 
+// MARK: PiP 系统回调（v1.2.2 诊断：只记日志，尤其 failedToStart 的完整 error；restore 询问照常回 true）
+
+extension CompositePipEngine: AVPictureInPictureControllerDelegate {
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DiagLog.log("拼图 delegate willStart")
+    }
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DiagLog.log("拼图 delegate didStart")
+        DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        let e = error as NSError
+        DiagLog.log("拼图 delegate failedToStart：\(error.localizedDescription)（domain=\(e.domain) code=\(e.code)）")
+    }
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DiagLog.log("拼图 delegate didStop")
+        DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        DiagLog.log("拼图 delegate restoreUserInterface 询问 → 回 true")
+        completionHandler(true)
+    }
+}
+
 // MARK: 宿主视图：把合成层挂进播放页视图层级并跟随尺寸
 
 final class CompositeHostView: UIView {
@@ -339,6 +404,7 @@ final class CompositeHostView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         CompositePipEngine.shared.displayLayer.frame = bounds
+        CompositePipEngine.shared.noteHostFrame(bounds, inWindow: window != nil)
     }
 }
 

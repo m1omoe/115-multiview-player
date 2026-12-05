@@ -3,7 +3,8 @@ import AVKit
 import AVFoundation
 
 /// 单格播放器：一个 AVPlayer 播 HLS（AVURLAsset 带 Cookie/Referer 头，VideoToolbox 硬解）。
-final class CellController: ObservableObject, Identifiable {
+/// 继承 NSObject 是为了给 PiP 控制器当 delegate（v1.2.2 起装 delegate 记系统回调）。
+final class CellController: NSObject, ObservableObject, Identifiable {
     let index: Int
     var id: Int { index }
     let player = AVPlayer()
@@ -35,6 +36,7 @@ final class CellController: ObservableObject, Identifiable {
 
     init(index: Int) {
         self.index = index
+        super.init()
         player.actionAtItemEnd = .pause
     }
     deinit {
@@ -122,7 +124,7 @@ final class CellController: ObservableObject, Identifiable {
     }
     func setMuted(_ muted: Bool) { player.isMuted = muted }
 
-    // MARK: 画中画（AVPictureInPictureController 绑定本格的 AVPlayerLayer；不用 delegate，状态靠调用点与控制器实际值维护）
+    // MARK: 画中画（AVPictureInPictureController 绑定本格的 AVPlayerLayer；v1.2.2 起装 delegate 只记系统回调日志，状态仍靠 refreshPipState 读实际值维护）
     /// PlayerLayerView 拿到本格的 AVPlayerLayer 后调用；只建一次控制器
     func setupPip(layer: AVPlayerLayer) {
         guard pipController == nil else { return }
@@ -135,8 +137,9 @@ final class CellController: ObservableObject, Identifiable {
             return
         }
         pipController = ctrl
-        PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: pipAutoStartDesired)   // ObjC 实现，理由见 PipAutoStart.h
-        DiagLog.log("单格#\(index) PiP 控制器已创建，应用自动标记 canStart=\(pipAutoStartDesired)")
+        ctrl.delegate = self
+        DiagLog.log("单格#\(index) PiP 控制器已创建 控制器=\(ObjectIdentifier(ctrl))，应用自动标记 canStart=\(pipAutoStartDesired)")
+        PipAutoStartLog.apply(controller: ctrl, enabled: pipAutoStartDesired, tag: "单格#\(index)")
         refreshPipState()
     }
     /// 设置本格是否为自动画中画目标：上滑回主屏/切到其他 App 时目标格自动弹画中画（系统「自动开启画中画」开时生效）
@@ -144,8 +147,7 @@ final class CellController: ObservableObject, Identifiable {
         let changed = enabled != pipAutoStartDesired
         pipAutoStartDesired = enabled
         if let ctrl = pipController {
-            PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: enabled)
-            if changed { DiagLog.log("单格#\(index) 自动标记写入 canStart=\(enabled)") }
+            PipAutoStartLog.apply(controller: ctrl, enabled: enabled, tag: "单格#\(index)")
         } else if changed {
             DiagLog.log("单格#\(index) 自动标记期望值变更为 \(enabled)（控制器未建，待 setupPip 应用）")
         }
@@ -198,6 +200,31 @@ final class CellController: ObservableObject, Identifiable {
         pipController?.stopPictureInPicture()
         isPipActive = false
         if CellController.pipOwner === self { CellController.pipOwner = nil }
+    }
+}
+
+// MARK: PiP 系统回调（v1.2.2 诊断：只记日志，尤其 failedToStart 的完整 error；restore 询问照常回 true）
+
+extension CellController: AVPictureInPictureControllerDelegate {
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DiagLog.log("单格#\(index) delegate willStart")
+    }
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DiagLog.log("单格#\(index) delegate didStart")
+        refreshPipState()
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        let e = error as NSError
+        DiagLog.log("单格#\(index) delegate failedToStart：\(error.localizedDescription)（domain=\(e.domain) code=\(e.code)）")
+        refreshPipState()
+    }
+    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        DiagLog.log("单格#\(index) delegate didStop")
+        refreshPipState()
+    }
+    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        DiagLog.log("单格#\(index) delegate restoreUserInterface 询问 → 回 true")
+        completionHandler(true)
     }
 }
 

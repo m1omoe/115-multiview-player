@@ -11,6 +11,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)applyWithController:(AVPictureInPictureController *)controller enabled:(BOOL)enabled
     NS_SWIFT_NAME(applyPipAutoStart(controller:enabled:));
 
+/// 读回该属性的实际值（v1.2.2 诊断：每次写入后立刻读回核对，确认写没写进去）
++ (BOOL)currentWithController:(AVPictureInPictureController *)controller
+    NS_SWIFT_NAME(readPipAutoStart(controller:));
+
 @end
 
 NS_ASSUME_NONNULL_END
