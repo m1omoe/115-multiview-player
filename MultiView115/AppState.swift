@@ -35,6 +35,8 @@ final class AppState: ObservableObject {
     /// v1.2.10：本轮切出是否已在 willResignActive 阶段发出拼图 start
     /// （已发出则 scenePhase .inactive 不再重复调起、也不退单格兜底抢跑；回 active 时复位）
     private var compositeStartAttemptedThisCycle = false
+    /// v1.2.11：各格 timeControlStatus 观察（拼图 PiP 后台对账的「任意格转 paused」触发点）
+    private var cellStatusObservers: [NSKeyValueObservation] = []
 
     var settings: PlayerSettings { store.data.settings }
     var visibleCells: [CellController] { Array(cells.prefix(settings.cellCount)) }
@@ -58,19 +60,31 @@ final class AppState: ObservableObject {
                 self?.reconcilePlaybackOnForeground()
             }
         }
-        // v1.2.9：拼图 PiP 窗口的播放/暂停转发到出声格，并同步该格意图标记
-        // （暂停同步 isPausedByUser=true，回前台对账就不会把用户在 PiP 里按的暂停误恢复）
+        // v1.2.11：拼图 PiP 一启动立刻跑后台对账（源播放器进后台会被系统暂停，意图在播的格当场拉回）
+        CompositePipEngine.shared.onPipStarted = { [weak self] in
+            Task { @MainActor in self?.reconcilePlaybackWhileCompositePipActive(source: "didStart") }
+        }
+        // v1.2.11：任意格播放状态变为 paused 的观察点——拼图 PiP active 期间任一格被系统
+        // 暂停都立刻跑后台对账拉回（用户手动暂停的格意图为暂停，对账会跳过，不会误恢复）
+        for cell in cells {
+            let obs = cell.player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+                guard p.timeControlStatus == .paused else { return }
+                Task { @MainActor in self?.reconcilePlaybackWhileCompositePipActive(source: "格转paused") }
+            }
+            cellStatusObservers.append(obs)
+        }
+        // v1.2.11：拼图 PiP 窗口的播放/暂停同步到全部格的意图与执行（运输键语义；
+        // v1.2.9 只转发焦点格，其他格意图没同步，暂停判定与对账口径对不齐）：
+        // true → 全部格 play() 且意图清为在播；false → 全部格 pause() 且意图记暂停，
+        // 回前台/后台对账都不会把用户在 PiP 里按的暂停误恢复
         CompositePipEngine.shared.onPipSetPlaying = { [weak self] playing in
             Task { @MainActor in
-                guard let self, self.visibleCells.indices.contains(self.lastAudioIndex) else { return }
-                let cell = self.visibleCells[self.lastAudioIndex]
-                if playing {
-                    cell.player.play(); cell.isPausedByUser = false
-                    DiagLog.log("拼图 PiP setPlaying(true) 已转发：格#\(cell.index) play()")
-                } else {
-                    cell.player.pause(); cell.isPausedByUser = true
-                    DiagLog.log("拼图 PiP setPlaying(false) 已转发：格#\(cell.index) pause()（PiP 窗口暂停，同步意图）")
+                guard let self else { return }
+                for cell in self.visibleCells where cell.item != nil {
+                    if playing { cell.player.play(); cell.isPausedByUser = false }
+                    else { cell.player.pause(); cell.isPausedByUser = true }
                 }
+                DiagLog.log("拼图 PiP setPlaying(\(playing)) 已同步全部格：\(playing ? "全部 play()、意图=在播" : "全部 pause()、意图=暂停")")
             }
         }
         // v1.2.10：拼图 PiP 主动调起改挂 willResignActive——样本缓冲型内容源要求 start 时
@@ -228,8 +242,9 @@ final class AppState: ObservableObject {
             DiagLog.log("PiP 路由：走拼图（渲染+拼图 PiP）\(routeCtx)")
             let (canvas, slots) = compositeLayout()
             engine.configure(slots: slots, canvas: canvas)
-            // 播放委托的焦点 = 出声格（与单格路目标格同一口径）
-            if visibleCells.indices.contains(audioIdx) { engine.setFocusPlayer(visibleCells[audioIdx].player) }
+            // 播放委托的焦点 = 出声格（与单格路目标格同一口径）；v1.2.11 登记整格，
+            // 暂停判定要读该格的播放意图 isPausedByUser（见 CompositePip 播放委托改判）
+            if visibleCells.indices.contains(audioIdx) { engine.setFocusCell(visibleCells[audioIdx]) }
         } else {
             let decision: String
             if !settings.pipEnabled { decision = "全关（总开关关）" }
@@ -318,6 +333,8 @@ final class AppState: ObservableObject {
         guard phase == .inactive else {
             if phase == .background {
                 DiagLog.log("handleScenePhase：phase=background 不再主动调起（单格调起时机为 inactive、拼图为 willResignActive），跳过")
+                // v1.2.11：拼图 PiP 已 active 时进 background 正是源播放器被系统暂停的高发点，立刻跑后台对账拉回
+                if engine.pipActive { reconcilePlaybackWhileCompositePipActive(source: "scenePhase-background") }
             } else if phase == .active {
                 compositeStartAttemptedThisCycle = false
                 reconcilePlaybackOnForeground()
@@ -354,14 +371,27 @@ final class AppState: ObservableObject {
     }
     /// 播放对账（v1.2.5 起，v1.2.7 复用到 PiP didStop）：切出去时被误暂停的格子自动恢复播放。
     /// scenePhase 回 active 时跑；单格 PiP 的 didStop 回调里也立刻跑同一份，不等回前台。
-    /// 只动「用户意图在播（isPausedByUser=false，即 CellController 现有播放状态）但 player 实际已暂停
-    /// （rate=0 且 timeControlStatus=.paused）」的格；用户手动暂停的格（意图为暂停）不碰，缓冲中（waiting）的格不碰。
     private func reconcilePlaybackOnForeground() {
+        reconcilePlayback(prefix: "回前台对账")
+    }
+    /// 拼图 PiP 后台对账入口（v1.2.11）：拼图 PiP active 期间专用，与回前台对账共用同一份
+    /// 实现（reconcilePlayback），仅入口条件与日志口径不同。v1.2.10 真机实证：didStart 后
+    /// 0.14 秒焦点格即被系统暂停、画面冻住——PiP 还开着时就得把意图在播的格当场拉回。
+    /// 触发点：拼图 delegate didStart、scenePhase 进 background（PiP active 时）、任意格转 paused。
+    private func reconcilePlaybackWhileCompositePipActive(source: String) {
+        guard CompositePipEngine.shared.pipActive else { return }
+        DiagLog.log("后台对账[\(source)]：拼图 PiP active，检查各格播放恢复")
+        reconcilePlayback(prefix: "后台对账恢复")
+    }
+    /// 对账实现（回前台对账与拼图 PiP 后台对账共用）：只动「用户意图在播
+    /// （isPausedByUser=false，即 CellController 现有播放状态）但 player 实际已暂停
+    /// （rate=0 且 timeControlStatus=.paused）」的格；用户手动暂停的格（意图为暂停）不碰，缓冲中（waiting）的格不碰。
+    private func reconcilePlayback(prefix: String) {
         for cell in visibleCells where cell.item != nil {
             guard !cell.isPausedByUser else { continue }
             let p = cell.player
             if p.rate == 0 && p.timeControlStatus == .paused {
-                DiagLog.log("回前台对账：格#\(cell.index) 意图在播但 player 已暂停（rate=0 timeControlStatus=paused），自动 play() 恢复")
+                DiagLog.log("\(prefix)：格#\(cell.index) 意图在播但 player 已暂停（rate=0 timeControlStatus=paused），自动 play() 恢复")
                 p.play()
             }
         }

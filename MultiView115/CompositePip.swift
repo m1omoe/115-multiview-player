@@ -25,7 +25,10 @@ import QuartzCore
 /// start 时场景仍 ForegroundActive，此前全在 scenePhase .inactive 后调起故必拒。
 /// 本版：主动调起改由 AppState 挂 UIApplication.willResignActiveNotification 在场景
 /// 仍 ForegroundActive 的最后时刻同步发出；.inactive 不再调起拼图；重试阶梯取消
-/// （后段尝试必在非 Active 态、无意义）。
+/// （后段尝试必在非 Active 态、无意义）。拼图 PiP 自此真机 didStart 成功（用户截图实证）。
+/// v1.2.11 残留问题修：didStart 后 0.14 秒焦点格被系统暂停、isPlaybackPaused 读瞬时状态
+/// 答 true 致 PiP 呈暂停状——本版暂停判定改按焦点格播放意图（isPausedByUser）回答；
+/// 焦点登记改整格（setFocusCell）；didStart 后由 AppState 跑后台对账把意图在播的格拉回。
 final class CompositePipEngine: NSObject {
     static let shared = CompositePipEngine()
 
@@ -83,12 +86,16 @@ final class CompositePipEngine: NSObject {
     private var pipCreateAttempted = false
     /// 本引擎是否为自动画中画目标（AppState 路由维护：拼图路由时 true，其余 false）
     private var pipAutoStartDesired = false
-    /// 焦点（出声格）player：播放委托的暂停判定与 setPlaying 转发都以它为准
+    /// 焦点（出声格）player：播放委托的 setPlaying 转发以它为准（兜底路径）
     private weak var focusPlayer: AVPlayer?
+    /// 焦点（出声格）整格（v1.2.11）：播放委托的暂停判定读它的播放意图 isPausedByUser，不读瞬时状态
+    private weak var focusCell: CellController?
     private var focusStatusObserver: NSKeyValueObservation?
+    /// 拼图 PiP 启动回调（AppState 挂：didStart 后立即跑后台对账，把被系统暂停的格拉回）
+    var onPipStarted: (() -> Void)?
     /// 拼图 PiP 停止回调（AppState 挂：didStop 后立即跑对账恢复播放，不等 scenePhase）
     var onPipStopped: (() -> Void)?
-    /// 拼图 PiP 窗口播放/暂停转发（AppState 挂：作用于出声格并同步其意图标记）
+    /// 拼图 PiP 窗口播放/暂停转发（AppState 挂：同步全部格的意图并执行，与运输键语义对齐）
     var onPipSetPlaying: ((Bool) -> Void)?
 
     var pipPossible: Bool { pipController?.isPictureInPicturePossible ?? false }
@@ -386,9 +393,12 @@ final class CompositePipEngine: NSObject {
         }
     }
 
-    /// 焦点（出声格）player 登记：换焦点时重挂 timeControlStatus 观察——
-    /// 焦点格播放/暂停/缓冲状态每次变化后都调 invalidatePlaybackState()（清单②）
-    func setFocusPlayer(_ player: AVPlayer?) {
+    /// 焦点（出声格）登记（v1.2.11 改登记整格）：换焦点时重挂 timeControlStatus 观察——
+    /// 焦点格播放/暂停/缓冲状态每次变化后都调 invalidatePlaybackState()（清单②，保留）；
+    /// 整格登记是为了暂停判定能读该格的播放意图 isPausedByUser（见播放委托改判）
+    func setFocusCell(_ cell: CellController?) {
+        let player = cell?.player
+        focusCell = cell
         if focusPlayer !== player {
             focusStatusObserver?.invalidate(); focusStatusObserver = nil
             focusPlayer = player
@@ -401,7 +411,7 @@ final class CompositePipEngine: NSObject {
                     }
                 }
             }
-            DiagLog.log("拼图 焦点 player 已更新：\(player == nil ? "nil" : "有")")
+            DiagLog.log("拼图 焦点格已更新：\(cell == nil ? "nil" : "格#\(cell!.index)")")
         }
         invalidatePipPlaybackState()
     }
@@ -483,6 +493,9 @@ extension CompositePipEngine: AVPictureInPictureControllerDelegate {
     }
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DiagLog.log("拼图 delegate didStart")
+        // v1.2.11：PiP 一启动立刻通知 AppState 跑后台对账（源播放器进后台会被系统暂停，
+        // 意图在播的格当场 play() 拉回，不等冻住才处理）
+        onPipStarted?()
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         // 清单①：只记 domain/code 等于蒙眼——localizedFailureReason 与 userInfo 全量才是系统给的真正原因
@@ -527,10 +540,18 @@ extension CompositePipEngine: AVPictureInPictureSampleBufferPlaybackDelegate {
         DiagLog.log("拼图 delegate timeRange：恒回 start=0.000 duration=+inf（live 口径）")
         return CMTimeRange(start: .zero, duration: .positiveInfinity)
     }
-    /// 暂停判定（v1.2.4 改判口径）：仅焦点格真暂停（rate=0 且 timeControlStatus=.paused）才回 true，缓冲 waiting 不算暂停
+    /// 暂停判定（v1.2.11 改按播放意图）：焦点格意图在播（isPausedByUser=false）→ false、
+    /// 意图暂停 → true，不再读瞬时 rate/tcs。v1.2.10 真机实证：didStart 后 0.14 秒焦点格被
+    /// 系统瞬时暂停，旧口径（v1.2.4 瞬时改判）据此答 true，PiP 立刻显示大播放键呈暂停状、
+    /// 焦点格画面冻住——意图没变就不算暂停。无焦点格登记时回退旧瞬时口径。
     func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        if let cell = focusCell {
+            let paused = cell.isPausedByUser
+            DiagLog.log("拼图 delegate isPlaybackPaused → \(paused)（按焦点格#\(cell.index)播放意图 isPausedByUser=\(cell.isPausedByUser) 焦点rate=\(focusPlayer?.rate ?? -1) 焦点tcs=\(tcsText(focusPlayer))）")
+            return paused
+        }
         let paused = focusPlayer.map { $0.rate == 0 && $0.timeControlStatus == .paused } ?? true
-        DiagLog.log("拼图 delegate isPlaybackPaused → \(paused)（焦点rate=\(focusPlayer?.rate ?? -1) 焦点tcs=\(tcsText(focusPlayer))）")
+        DiagLog.log("拼图 delegate isPlaybackPaused → \(paused)（无焦点格登记，回退瞬时口径 焦点rate=\(focusPlayer?.rate ?? -1) 焦点tcs=\(tcsText(focusPlayer))）")
         return paused
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newSize: CMVideoDimensions) {

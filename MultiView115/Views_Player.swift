@@ -100,14 +100,18 @@ struct PlayerView: View {
     private func mainLayout(size: CGSize, smallCount: Int, overlayOnly: Bool) -> AnyView {
         let cells = app.visibleCells
         if size.width >= size.height {
+            // v1.2.11：侧列显式定宽 = 容器宽 − 主格宽 − 间距 − 内边距，一行总宽恰好等于容器宽，
+            // 不许侧列按内容理想宽度把整行撑出容器（窄列格的按钮行曾把格子连画面带标题推出屏幕右缘）
+            let mainW = size.width * 0.66
+            let sideW = max(0, size.width - mainW - 2 - 4)
             return AnyView(
                 HStack(spacing: 2) {
-                    CellView(cell: cells[0], overlayOnly: overlayOnly).frame(width: size.width * 0.66)
+                    CellView(cell: cells[0], overlayOnly: overlayOnly).frame(width: mainW)
                     VStack(spacing: 2) {
                         ForEach(1...smallCount, id: \.self) { i in
                             if i < cells.count { CellView(cell: cells[i], overlayOnly: overlayOnly) }
                         }
-                    }
+                    }.frame(width: sideW)
                 }.padding(2)
             )
         }
@@ -131,13 +135,16 @@ struct PlayerView: View {
         let cells = app.visibleCells
         let smalls = Array(cells.dropFirst(2))
         if size.width >= size.height {
+            // v1.2.11：同 mainLayout——右列显式定宽收进容器，一行总宽不得超出容器宽
+            let leftW = size.width * 0.68
+            let sideW = max(0, size.width - leftW - 2 - 4)
             return AnyView(
                 HStack(spacing: 2) {
                     VStack(spacing: 2) { CellView(cell: cells[0], overlayOnly: overlayOnly); CellView(cell: cells[1], overlayOnly: overlayOnly) }
-                        .frame(width: size.width * 0.68)
+                        .frame(width: leftW)
                     VStack(spacing: 2) {
                         ForEach(smalls) { cell in CellView(cell: cell, overlayOnly: overlayOnly) }
-                    }
+                    }.frame(width: sideW)
                 }.padding(2)
             )
         }
@@ -207,7 +214,7 @@ struct CellView: View {
     private var topBar: some View {
         HStack(alignment: .top, spacing: 4) {
             Text(cell.item?.name ?? cell.status)
-                .font(.caption2).foregroundColor(.white).lineLimit(2)
+                .font(.caption2).foregroundColor(.white).lineLimit(1).truncationMode(.tail)
                 .shadow(radius: 2)
             Spacer()
             if !cell.qualityLabel.isEmpty {
@@ -250,37 +257,47 @@ struct CellView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
     }
     private func controlBar(_ item: VideoItem) -> some View {
-        HStack(spacing: 10) {
-            ctrl(cell.isLocked ? "lock.fill" : "lock.open", active: cell.isLocked) { cell.isLocked.toggle() }
-            ctrl(isAudioSource ? "speaker.wave.2.fill" : "speaker.slash", active: isAudioSource) { app.setAudioSource(cell.index); app.updateAudio() }
-            ctrl("heart.fill", active: pref?.favorite == true) { store.setLikeDislike(item: item, mark: "like") }
-            ctrl("hand.thumbsdown.fill", active: pref?.disliked == true) { store.setLikeDislike(item: item, mark: "dislike") }
-            ctrl("eye.slash.fill", active: pref?.excluded == true) {
-                let nowExcluded = !(pref?.excluded ?? false)
-                store.setMark(pickcode: item.pickcode, snapshot: item.snapshot(), excluded: nowExcluded)
-                if nowExcluded { Task { await app.replaceCell(cell) } }
-            }
-            ctrl("forward.end.fill") { Task { await app.nextCell(cell) } }
-            if app.settings.pipEnabled {
-                if app.compositePipApplicable {
-                    // 拼图模式+拼图档（v1.2.9）：任意格的画中画按钮都启停拼图 PiP（全部画面拼进一个窗口）
-                    ctrl(app.compositePipActiveNow ? "pip.exit" : "pip.enter", active: app.compositePipActiveNow) { app.toggleCompositePip() }
-                        .disabled(!app.compositePipPossible && !app.compositePipActiveNow)
-                        .opacity(!app.compositePipPossible && !app.compositePipActiveNow ? 0.35 : 1)
-                } else {
-                    ctrl(cell.isPipActive ? "pip.exit" : "pip.enter", active: cell.isPipActive) { cell.togglePip() }
-                        .disabled(!cell.isPipPossible && !cell.isPipActive)
-                        .opacity(!cell.isPipPossible && !cell.isPipActive ? 0.35 : 1)
-                }
-            }
-            moreMenu
+        // v1.2.11：按钮行必须完整落在格内——按格可用宽度三档自适应（ViewThatFits 选第一档放得下的）：
+        // 标准（间距10/body）→ 紧凑（间距6/callout）→ 极窄（间距3/footnote）。旧实现固定字号间距，
+        // 窄格（双主/混合布局的侧列格）里整行理想宽度超过格宽，会把格子连同画面、标题一起撑出屏幕被切。
+        ViewThatFits(in: .horizontal) {
+            controlRow(item, spacing: 10, font: .body)
+            controlRow(item, spacing: 6, font: .callout)
+            controlRow(item, spacing: 3, font: .footnote)
         }
         .padding(.horizontal, 6).padding(.vertical, 3)
         .background(Color.black.opacity(0.45))
         // 操作条内任意点按都重置自动隐藏计时（与按钮自身动作并行，不拦截）
         .simultaneousGesture(TapGesture().onEnded { if showControls { scheduleAutoHide() } })
     }
-    private var moreMenu: some View {
+    private func controlRow(_ item: VideoItem, spacing: CGFloat, font: Font) -> some View {
+        HStack(spacing: spacing) {
+            ctrl(cell.isLocked ? "lock.fill" : "lock.open", active: cell.isLocked, font: font) { cell.isLocked.toggle() }
+            ctrl(isAudioSource ? "speaker.wave.2.fill" : "speaker.slash", active: isAudioSource, font: font) { app.setAudioSource(cell.index); app.updateAudio() }
+            ctrl("heart.fill", active: pref?.favorite == true, font: font) { store.setLikeDislike(item: item, mark: "like") }
+            ctrl("hand.thumbsdown.fill", active: pref?.disliked == true, font: font) { store.setLikeDislike(item: item, mark: "dislike") }
+            ctrl("eye.slash.fill", active: pref?.excluded == true, font: font) {
+                let nowExcluded = !(pref?.excluded ?? false)
+                store.setMark(pickcode: item.pickcode, snapshot: item.snapshot(), excluded: nowExcluded)
+                if nowExcluded { Task { await app.replaceCell(cell) } }
+            }
+            ctrl("forward.end.fill", font: font) { Task { await app.nextCell(cell) } }
+            if app.settings.pipEnabled {
+                if app.compositePipApplicable {
+                    // 拼图模式+拼图档（v1.2.9）：任意格的画中画按钮都启停拼图 PiP（全部画面拼进一个窗口）
+                    ctrl(app.compositePipActiveNow ? "pip.exit" : "pip.enter", active: app.compositePipActiveNow, font: font) { app.toggleCompositePip() }
+                        .disabled(!app.compositePipPossible && !app.compositePipActiveNow)
+                        .opacity(!app.compositePipPossible && !app.compositePipActiveNow ? 0.35 : 1)
+                } else {
+                    ctrl(cell.isPipActive ? "pip.exit" : "pip.enter", active: cell.isPipActive, font: font) { cell.togglePip() }
+                        .disabled(!cell.isPipPossible && !cell.isPipActive)
+                        .opacity(!cell.isPipPossible && !cell.isPipActive ? 0.35 : 1)
+                }
+            }
+            moreMenu(font: font)
+        }
+    }
+    private func moreMenu(font: Font) -> some View {
         Menu {
             Button("同目录连播") { Task { await app.enterSameFolder(from: cell) } }
             Button("加入收藏夹…") { showFolderPicker = true }
@@ -292,7 +309,7 @@ struct CellView: View {
                 app.updateAudio()
             }
         } label: {
-            Image(systemName: "ellipsis.circle.fill").font(.body).foregroundColor(.white).shadow(radius: 2)
+            Image(systemName: "ellipsis.circle.fill").font(font).foregroundColor(.white).shadow(radius: 2)
         }
     }
     private var qualityMenu: some View {
@@ -334,9 +351,9 @@ struct CellView: View {
             Text(cell.status).font(.caption2).foregroundColor(.white.opacity(0.7)).lineLimit(2).padding(.horizontal, 6)
         }
     }
-    private func ctrl(_ icon: String, active: Bool = false, action: @escaping () -> Void) -> some View {
+    private func ctrl(_ icon: String, active: Bool = false, font: Font = .body, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: icon).font(.body)
+            Image(systemName: icon).font(font)
                 .foregroundColor(active ? .yellow : .white)
                 .shadow(radius: 2)
         }
