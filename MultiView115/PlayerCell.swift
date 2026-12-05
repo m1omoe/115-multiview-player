@@ -218,8 +218,16 @@ extension CellController: AVPictureInPictureControllerDelegate {
         refreshPipState()
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        // v1.2.10：与拼图路同口径记完整 NSError——failureReason 与 userInfo 全量才是系统给的真正原因
         let e = error as NSError
-        DiagLog.log("单格#\(index) delegate failedToStart：\(error.localizedDescription)（domain=\(e.domain) code=\(e.code)）")
+        var parts = ["单格#\(index) delegate failedToStart：\(e.localizedDescription)（domain=\(e.domain) code=\(e.code)）"]
+        if let r = e.localizedFailureReason { parts.append("failureReason=\(r)") }
+        if let s = e.localizedRecoverySuggestion { parts.append("recoverySuggestion=\(s)") }
+        if let h = e.helpAnchor { parts.append("helpAnchor=\(h)") }
+        for key in e.userInfo.keys.sorted() {
+            parts.append("userInfo[\(key)]=\(String(describing: e.userInfo[key]))")
+        }
+        DiagLog.log(parts.joined(separator: " "))
         refreshPipState()
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {

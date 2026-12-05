@@ -19,6 +19,13 @@ import QuartzCore
 /// ③入队 PTS 改帧计数（timescale 30、无 controlTimebase、DTS invalid）；
 /// ④入队/就绪/状态改走 layer.sampleBufferRenderer（iOS 17+ 现行 API）；
 /// ⑤format description 按画布尺寸缓存一份复用；⑥主动调起失败走 350/600/900/1200ms 重试阶梯。
+/// v1.2.10 调起时机修正（v1.2.9 真机日志实证的根因）：failedToStart 完整原因 =
+/// 「The UIScene for the content source has an activation state other than
+/// UISceneActivationStateForegroundActive, which is not allowed.」——样本缓冲型内容源要求
+/// start 时场景仍 ForegroundActive，此前全在 scenePhase .inactive 后调起故必拒。
+/// 本版：主动调起改由 AppState 挂 UIApplication.willResignActiveNotification 在场景
+/// 仍 ForegroundActive 的最后时刻同步发出；.inactive 不再调起拼图；重试阶梯取消
+/// （后段尝试必在非 Active 态、无意义）。
 final class CompositePipEngine: NSObject {
     static let shared = CompositePipEngine()
 
@@ -79,8 +86,6 @@ final class CompositePipEngine: NSObject {
     /// 焦点（出声格）player：播放委托的暂停判定与 setPlaying 转发都以它为准
     private weak var focusPlayer: AVPlayer?
     private var focusStatusObserver: NSKeyValueObservation?
-    /// start 重试阶梯的待执行项（清单⑥）
-    private var startRetryItems: [DispatchWorkItem] = []
     /// 拼图 PiP 停止回调（AppState 挂：didStop 后立即跑对账恢复播放，不等 scenePhase）
     var onPipStopped: (() -> Void)?
     /// 拼图 PiP 窗口播放/暂停转发（AppState 挂：作用于出声格并同步其意图标记）
@@ -166,7 +171,6 @@ final class CompositePipEngine: NSObject {
 
     /// 模式切走/总开关关/参与格不足时全拆（含拼图 PiP 控制器）
     func teardown() {
-        cancelStartRetries()
         if pipActive {
             DiagLog.log("拼图 teardown：PiP 进行中，先 stopPictureInPicture")
             pipController?.stopPictureInPicture()
@@ -367,7 +371,6 @@ final class CompositePipEngine: NSObject {
 
     private func destroyPipController(reason: String) {
         guard let ctrl = pipController else { return }
-        cancelStartRetries()
         pipController = nil
         DiagLog.log("拼图 PiP 控制器销毁（\(reason)）：控制器=\(ObjectIdentifier(ctrl))")
     }
@@ -408,8 +411,9 @@ final class CompositePipEngine: NSObject {
         pipController?.invalidatePlaybackState()
     }
 
-    /// 主动调起拼图 PiP（切出时 AppState 调用；手动按钮走 togglePip）：
-    /// 发出首次 start 后挂 350/600/900/1200ms 重试阶梯（清单⑥）。返回是否发出了首次调用。
+    /// 主动调起拼图 PiP（v1.2.10：由 AppState 在 willResignActive 回调里同步调用——
+    /// 场景仍 ForegroundActive 的最后时刻；手动按钮走 togglePip，此时 App 本就在前台）。
+    /// 只发一次 start，不再挂重试阶梯。返回是否发出了调用。
     @discardableResult
     func startPip() -> Bool {
         guard let ctrl = pipController else {
@@ -424,21 +428,35 @@ final class CompositePipEngine: NSObject {
             DiagLog.log("拼图 startPip：已 active，无需调起")
             return true
         }
-        cancelStartRetries()
         performStartAttempt(1)
-        scheduleStartRetries()
         return true
     }
 
     func stopPip() {
-        cancelStartRetries()
         if pipActive { DiagLog.log("拼图 stopPip") }
         pipController?.stopPictureInPicture()
     }
 
-    /// 格子菜单画中画按钮：未开则开（带重试阶梯），已开则关
+    /// 格子菜单画中画按钮：未开则开，已开则关
     func togglePip() {
         if pipActive { stopPip() } else { startPip() }
+    }
+
+    /// 当前窗口场景的 activationState（日志用：验证调起时确为 ForegroundActive=0）
+    private func sceneActivationText() -> String {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
+            return "无场景"
+        }
+        let name: String
+        switch scene.activationState {
+        case .foregroundActive: name = "ForegroundActive"
+        case .foregroundInactive: name = "ForegroundInactive"
+        case .background: name = "Background"
+        case .unattached: name = "Unattached"
+        @unknown default: name = "unknown"
+        }
+        return "\(scene.activationState.rawValue) \(name)"
     }
 
     private func performStartAttempt(_ n: Int) {
@@ -451,46 +469,9 @@ final class CompositePipEngine: NSObject {
             return
         }
         let r = renderer
-        DiagLog.log("拼图 start#\(n) 全量状态：possible=\(ctrl.isPictureInPicturePossible) active=false rendererStatus=\(r?.status.rawValue ?? -1) rendererError=\(r?.error?.localizedDescription ?? "无") rendererReady=\(r?.isReadyForMoreMediaData ?? false) layerReady=\(layerReadyValue(displayLayer)) 累计入队=\(framesEnqueued) lastPTS=\(String(format: "%.3f", lastFramePTS.seconds)) controlTimebase=\(displayLayer?.controlTimebase == nil ? "nil" : "非nil") hostInWindow=\(hostInWindow) hostFrame=\(Int(hostFrame.width))x\(Int(hostFrame.height)) 焦点rate=\(focusPlayer?.rate ?? -1) 焦点tcs=\(tcsText(focusPlayer))")
+        DiagLog.log("拼图 start#\(n) 全量状态：possible=\(ctrl.isPictureInPicturePossible) active=false 场景activationState=\(sceneActivationText()) rendererStatus=\(r?.status.rawValue ?? -1) rendererError=\(r?.error?.localizedDescription ?? "无") rendererReady=\(r?.isReadyForMoreMediaData ?? false) layerReady=\(layerReadyValue(displayLayer)) 累计入队=\(framesEnqueued) lastPTS=\(String(format: "%.3f", lastFramePTS.seconds)) controlTimebase=\(displayLayer?.controlTimebase == nil ? "nil" : "非nil") hostInWindow=\(hostInWindow) hostFrame=\(Int(hostFrame.width))x\(Int(hostFrame.height)) 焦点rate=\(focusPlayer?.rate ?? -1) 焦点tcs=\(tcsText(focusPlayer))")
         ctrl.startPictureInPicture()
         DiagLog.log("拼图 start#\(n)：已调用 startPictureInPicture")
-    }
-
-    /// 重试阶梯（清单⑥）：首次 start 后 +350/+600/+900/+1200ms 各重试一次；
-    /// 已 active 立即停；possible 转 false 停；App 已回前台（active）停——只在切出过程中试。
-    private func scheduleStartRetries() {
-        let delays: [TimeInterval] = [0.35, 0.6, 0.9, 1.2]
-        for (i, d) in delays.enumerated() {
-            let attempt = i + 2
-            let item = DispatchWorkItem { [weak self] in
-                guard let self, let ctrl = self.pipController else { return }
-                if ctrl.isPictureInPictureActive {
-                    DiagLog.log("拼图 重试#\(attempt)：已 active，停重试")
-                    self.cancelStartRetries()
-                    return
-                }
-                guard ctrl.isPictureInPicturePossible else {
-                    DiagLog.log("拼图 重试#\(attempt)：possible=false，停重试")
-                    self.cancelStartRetries()
-                    return
-                }
-                let appState = UIApplication.shared.applicationState
-                guard appState != .active else {
-                    DiagLog.log("拼图 重试#\(attempt)：App 已回前台（active），停重试")
-                    self.cancelStartRetries()
-                    return
-                }
-                DiagLog.log("拼图 重试#\(attempt)：appState=\(appState.rawValue)，再试 start")
-                self.performStartAttempt(attempt)
-            }
-            startRetryItems.append(item)
-            DispatchQueue.main.asyncAfter(deadline: .now() + d, execute: item)
-        }
-    }
-
-    private func cancelStartRetries() {
-        for item in startRetryItems { item.cancel() }
-        startRetryItems = []
     }
 }
 
@@ -502,7 +483,6 @@ extension CompositePipEngine: AVPictureInPictureControllerDelegate {
     }
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DiagLog.log("拼图 delegate didStart")
-        cancelStartRetries()
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         // 清单①：只记 domain/code 等于蒙眼——localizedFailureReason 与 userInfo 全量才是系统给的真正原因
@@ -518,7 +498,6 @@ extension CompositePipEngine: AVPictureInPictureControllerDelegate {
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DiagLog.log("拼图 delegate didStop")
-        cancelStartRetries()
         // PiP 一停立刻通知 AppState 跑对账恢复（与单格路同一口径，不等 scenePhase 回 active）
         onPipStopped?()
     }

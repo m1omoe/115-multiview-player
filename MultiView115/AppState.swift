@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 import WebKit
 import AVFoundation
 
@@ -29,6 +30,11 @@ final class AppState: ObservableObject {
     var roundPoolTotal = 0
     private var countCache: [String: Int] = [:]
     private var pendingRetry: (() async -> Void)?
+    /// v1.2.10：willResignActive 观察者 token（init 注册一次，deinit 注销，防重复注册）
+    private var willResignObserver: NSObjectProtocol?
+    /// v1.2.10：本轮切出是否已在 willResignActive 阶段发出拼图 start
+    /// （已发出则 scenePhase .inactive 不再重复调起、也不退单格兜底抢跑；回 active 时复位）
+    private var compositeStartAttemptedThisCycle = false
 
     var settings: PlayerSettings { store.data.settings }
     var visibleCells: [CellController] { Array(cells.prefix(settings.cellCount)) }
@@ -66,6 +72,46 @@ final class AppState: ObservableObject {
                     DiagLog.log("拼图 PiP setPlaying(false) 已转发：格#\(cell.index) pause()（PiP 窗口暂停，同步意图）")
                 }
             }
+        }
+        // v1.2.10：拼图 PiP 主动调起改挂 willResignActive——样本缓冲型内容源要求 start 时
+        // 场景仍 ForegroundActive（v1.2.9 真机日志实证的 -1001 根因），该通知回调是
+        // 场景转 ForegroundInactive 前的最后时刻。init 只跑一次、注册一次；deinit 注销。
+        willResignObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleWillResignActiveForCompositePip() }
+        }
+    }
+
+    deinit {
+        if let willResignObserver { NotificationCenter.default.removeObserver(willResignObserver) }
+    }
+
+    /// v1.2.10：willResignActive 回调（场景仍 ForegroundActive）：当前路由为拼图模式+拼图档、
+    /// 总开关开、拼图控制器已建且 possible 且未 active 时，立即同步调起拼图 PiP。
+    /// 其余路由（单格档/放大态/格数不足）不在这里动——单格路仍走 scenePhase .inactive 调起
+    /// （播放器层型不受 ForegroundActive 限制，已实证能成）。
+    private func handleWillResignActiveForCompositePip() {
+        let engine = CompositePipEngine.shared
+        guard settings.pipEnabled else {
+            DiagLog.log("willResignActive：pipEnabled=false，不调起拼图 PiP")
+            return
+        }
+        guard compositePipApplicable else {
+            DiagLog.log("willResignActive：当前非拼图路由（单格路在 .inactive 调起），不调起拼图 PiP")
+            return
+        }
+        if engine.pipActive {
+            DiagLog.log("willResignActive：拼图 PiP 已 active，不重复调起")
+            compositeStartAttemptedThisCycle = true
+            return
+        }
+        DiagLog.log("willResignActive：场景仍 ForegroundActive，立即调起拼图 PiP（possible=\(engine.pipPossible)）")
+        if engine.startPip() {
+            compositeStartAttemptedThisCycle = true
+        } else {
+            // 控制器未建/possible=false：本次没发出拼图 start，留给 .inactive 阶段退单格兜底
+            DiagLog.log("willResignActive：拼图 start 未发出（控制器未建/possible=false），待 .inactive 退单格兜底")
         }
     }
 
@@ -258,7 +304,9 @@ final class AppState: ObservableObject {
         }
     }
     /// scenePhase 变化（ContentView 转发）：每次先记全决策上下文；
-    /// v1.2.2 起调起时机改到 → inactive（上滑切出正经过这一拍）：无任一路 PiP 在开时按当前路由主动调 start。
+    /// 单格路自 v1.2.2 起调起时机在 → inactive（上滑切出正经过这一拍，播放器层型不受场景态限制）；
+    /// 拼图路自 v1.2.10 起改走 willResignActive（见 handleWillResignActiveForCompositePip）——
+    /// 样本缓冲型内容源在 .inactive 态调起必被系统以 activationState 非 ForegroundActive 拒。
     /// 已 active 的不重复调；startPictureInPicture 对已启动/启动中的控制器是幂等无操作，与系统自动标记重复触发无害（日志观察）。
     func handleScenePhase(_ phase: ScenePhase) {
         let engine = CompositePipEngine.shared
@@ -269,8 +317,9 @@ final class AppState: ObservableObject {
         DiagLog.log("handleScenePhase：phase=\(phase) 路由=\(route) pipEnabled=\(settings.pipEnabled) 拼图possible=\(engine.pipPossible) 拼图active=\(engine.pipActive) 单格active=\(anySingleActive) 焦点格#\(focusIdx) rate=\(focusPlayer?.rate ?? -1) timeControlStatus=\(tcsText(focusPlayer))")
         guard phase == .inactive else {
             if phase == .background {
-                DiagLog.log("handleScenePhase：phase=background 不再主动调起（调起时机为 inactive），跳过")
+                DiagLog.log("handleScenePhase：phase=background 不再主动调起（单格调起时机为 inactive、拼图为 willResignActive），跳过")
             } else if phase == .active {
+                compositeStartAttemptedThisCycle = false
                 reconcilePlaybackOnForeground()
             }
             return
@@ -284,14 +333,18 @@ final class AppState: ObservableObject {
             return
         }
         if compositePipApplicable {
-            // 拼图模式+拼图档：调起拼图控制器（引擎内带重试阶梯）；
-            // 控制器未建/possible=false 发不出调用时，退回 v1.2.7 的目标格单格路兜底
-            DiagLog.log("handleScenePhase：主动调起前（拼图）possible=\(engine.pipPossible) active=\(engine.pipActive)")
-            if !engine.startPip() {
-                DiagLog.log("handleScenePhase：拼图调起未发出（控制器未建/possible=false），退单格兜底")
-                startSinglePipFallback(reason: "拼图不可用退单格")
+            // v1.2.10：拼图不在 .inactive 调起（场景已 ForegroundInactive，样本缓冲型必被拒）——
+            // 调起已改走 willResignActive。此处只处理 willResignActive 没发出拼图 start 的情况：
+            // 已发出则什么都不做（防与启动中的拼图抢跑）；没发出（控制器未建/possible=false）
+            // 才退单格兜底（单格是播放器层型，在 .inactive 调起合法）。
+            if compositeStartAttemptedThisCycle {
+                DiagLog.log("handleScenePhase：拼图已在 willResignActive 阶段调起（当时场景 ForegroundActive），.inactive 不再重复调起")
+            } else {
+                DiagLog.log("handleScenePhase：拼图调起已改走 willResignActive，本次未发出拼图 start，.inactive 退单格兜底")
+                startSinglePipFallback(reason: "拼图未调起退单格")
+                DiagLog.log("handleScenePhase：兜底后 单格active=\(visibleCells.contains { $0.isPipActive })")
             }
-            DiagLog.log("handleScenePhase：主动调起后（拼图）拼图active=\(engine.pipActive) 单格active=\(visibleCells.contains { $0.isPipActive })")
+            compositeStartAttemptedThisCycle = false
             return
         }
         // 单格档/放大态：调起目标格（出声/焦点格）的常驻单格控制器
