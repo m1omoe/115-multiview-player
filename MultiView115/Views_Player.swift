@@ -160,8 +160,7 @@ struct PlayerView: View {
     }
 }
 
-/// 单格视图：视频 + 顶部信息 + 底部操作条（锁定/声音/喜欢/不喜欢/排除/换一个/同目录/画质/放大）
-/// 单格视图：视频 + 顶部信息 + 底部操作条（锁定/声音/喜欢/不喜欢/排除/换一个/同目录/画质/放大）
+/// 单格视图：视频 + 顶部信息 + 底部操作条（锁定/声音/喜欢/不喜欢/排除/下一个/画中画/更多：同目录/画质/放大）
 struct CellView: View {
     @ObservedObject var cell: CellController
     /// 拼图模式覆盖层形态（v1.2.6）：不渲染本格画面层（拼图表面是可见主表面），只叠透明底 + 信息条/菜单/点按热区
@@ -261,7 +260,7 @@ struct CellView: View {
                 store.setMark(pickcode: item.pickcode, snapshot: item.snapshot(), excluded: nowExcluded)
                 if nowExcluded { Task { await app.replaceCell(cell) } }
             }
-            ctrl("arrow.clockwise") { Task { await app.replaceCell(cell) } }
+            ctrl("forward.end.fill") { Task { await app.nextCell(cell) } }
             if app.settings.pipEnabled {
                 if app.compositePipApplicable, let target = app.pipTargetCell {
                     // 拼图模式（v1.2.7 收尾）：任意格的画中画按钮都启停目标格（出声格）的单格 PiP

@@ -467,6 +467,17 @@ final class AppState: ObservableObject {
             showVerification = true
         } catch { cell.status = "读取失败：\(error.localizedDescription)" }
     }
+    /// 单格「下一个」（脚本 cell-next 按钮 → swapCell）：锁定格不换片，给脚本同款提示；
+    /// 未锁定走现有 replaceCell 换源——优先消费本轮候选池（collectNextItem 口径），
+    /// 同目录模式下池与现抽兜底都来自当前目录（sampleOne 的 sameFolder 分支），换完自动播。
+    /// 播完自动连播（videoEndMode=next）走的是同一条 replaceCell 路径。
+    func nextCell(_ cell: CellController) async {
+        if cell.isLocked {
+            message = "该窗口已锁定，请先解锁再换片"
+            return
+        }
+        await replaceCell(cell)
+    }
     func playSingle(_ item: VideoItem) async {
         // 浏览/收藏点播：放进第一格，其余格继续随机补齐（脚本收藏播放同理）
         if let first = visibleCells.first { await loadCell(first, with: item) }
