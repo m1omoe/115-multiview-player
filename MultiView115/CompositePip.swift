@@ -66,6 +66,10 @@ final class CompositePipEngine: NSObject {
     private var lastPausedAnswer: Bool?
     /// 宿主视图弱引用：start 全量状态要读它的 isHidden/alpha
     weak var hostView: CompositeHostView?
+    /// start 瞬间是否已把宿主视图临时提到父视图最前（启动失败/会话结束/管线拆除后恢复原层级）
+    private var hostRaisedToFront = false
+    /// 最近一帧样本的 timing duration（start 全量状态行用：秒数 + 是否 valid）
+    private var lastSampleDuration: CMTime?
     /// 宿主视图上报的 frame 与是否在窗口里（轮询日志用；CALayer 无公开 window 属性，看宿主视图的）
     private(set) var hostFrame: CGRect = .zero
     private(set) var hostInWindow = false
@@ -134,10 +138,12 @@ final class CompositePipEngine: NSObject {
         if pipController != nil || !sources.isEmpty {
             DiagLog.log("拼图管线拆除：sources=\(sources.count) wasActive=\(wasActive) 累计入队=\(framesEnqueued) 帧")
         }
+        restoreHostViewOrder(reason: "管线拆除")
         framesEnqueued = 0
         firstFrameLogged = false
         lastFrameSummaryAt = 0
         lastPTSSeconds = nil
+        lastSampleDuration = nil
         lastPausedAnswer = nil
         stopPolling()
         displayLink?.invalidate(); displayLink = nil
@@ -198,6 +204,38 @@ final class CompositePipEngine: NSObject {
         lastPolledActive = a
     }
 
+    // MARK: 宿主视图提层（v1.2.4 嫌疑②：样本层被四格不透明播放器图层完全盖住时，系统可能以 -1001 拒启；
+    // 官方示例里样本层是最前面的可见画面。start 瞬间把宿主视图提到父视图最前，会话结束/启动失败再恢复）
+
+    /// 只动宿主视图本身在父视图内的顺序（ZStack 里它本是第一个子视图=最底层），格子与菜单的相对层级不碰
+    private func raiseHostViewToFront() {
+        guard let hv = hostView, let parent = hv.superview else {
+            DiagLog.log("拼图 升层：hostView 或 superview 为 nil，跳过")
+            return
+        }
+        if hostRaisedToFront {
+            DiagLog.log("拼图 升层：已在最前，跳过")
+            return
+        }
+        let before = parent.subviews.firstIndex(of: hv) ?? -1
+        parent.bringSubviewToFront(hv)
+        hostRaisedToFront = true
+        let after = parent.subviews.firstIndex(of: hv) ?? -1
+        DiagLog.log("拼图 升层：宿主视图已提到父视图最前 index \(before)→\(after)/共\(parent.subviews.count) 个子视图")
+    }
+    /// 恢复宿主视图回父视图最底层（= 它在 ZStack 里的原始位置）；failedToStart / didStop / 管线拆除时调用
+    private func restoreHostViewOrder(reason: String) {
+        guard hostRaisedToFront else { return }
+        hostRaisedToFront = false
+        guard let hv = hostView, let parent = hv.superview else {
+            DiagLog.log("拼图 降层：提层标记已复位，但 hostView/superview 为 nil（\(reason)）")
+            return
+        }
+        parent.sendSubviewToBack(hv)
+        let idx = parent.subviews.firstIndex(of: hv) ?? -1
+        DiagLog.log("拼图 降层：宿主视图已恢复原层级（\(reason)）index=\(idx)/共\(parent.subviews.count) 个子视图")
+    }
+
     // MARK: 手动启停
 
     func start() {
@@ -210,8 +248,17 @@ final class CompositePipEngine: NSObject {
             return
         }
         CellController.stopAnySinglePip() // 全局只许一个 PiP：先停单格那路
+        raiseHostViewToFront() // 启动瞬间让样本层成为最前面的可见画面（嫌疑②验证）
         let layerReady: Bool? = if #available(iOS 17.4, *) { displayLayer.isReadyForDisplay } else { nil }
-        DiagLog.log("拼图 start 全量状态：possible=\(ctrl.isPictureInPicturePossible) active=\(ctrl.isPictureInPictureActive) layerStatus=\(displayLayer.status.rawValue) layerError=\(displayLayer.error?.localizedDescription ?? "无") layerReady=\(layerReady.map { "\($0)" } ?? "n/a") 累计入队=\(framesEnqueued) lastPTS=\(lastPTSSeconds.map { String(format: "%.3f", $0) } ?? "无") controlTimebase=\(displayLayer.controlTimebase != nil ? "已设" : "未设") hostHidden=\(hostView.map { "\($0.isHidden)" } ?? "hostView=nil") hostAlpha=\(hostView.map { String(format: "%.2f", $0.alpha) } ?? "hostView=nil")")
+        let hostIndexText: String = {
+            guard let hv = hostView, let parent = hv.superview, let idx = parent.subviews.firstIndex(of: hv) else { return "n/a" }
+            return "\(idx)/\(parent.subviews.count)"
+        }()
+        let sampleDurationText: String = {
+            guard let d = lastSampleDuration else { return "无" }
+            return d.isValid ? "\(describeTime(d))s valid=true" : "\(describeTime(d)) valid=false"
+        }()
+        DiagLog.log("拼图 start 全量状态：possible=\(ctrl.isPictureInPicturePossible) active=\(ctrl.isPictureInPictureActive) layerStatus=\(displayLayer.status.rawValue) layerError=\(displayLayer.error?.localizedDescription ?? "无") layerReady=\(layerReady.map { "\($0)" } ?? "n/a") 累计入队=\(framesEnqueued) lastPTS=\(lastPTSSeconds.map { String(format: "%.3f", $0) } ?? "无") lastSampleDuration=\(sampleDurationText) controlTimebase=\(displayLayer.controlTimebase != nil ? "已设" : "未设") hostHidden=\(hostView.map { "\($0.isHidden)" } ?? "hostView=nil") hostAlpha=\(hostView.map { String(format: "%.2f", $0.alpha) } ?? "hostView=nil") hostRaised=\(hostRaisedToFront) hostIndex=\(hostIndexText)")
         DiagLog.log("拼图 start：已调用 startPictureInPicture")
         ctrl.startPictureInPicture()
     }
@@ -305,6 +352,7 @@ final class CompositePipEngine: NSObject {
         displayLayer.enqueue(sb)
         framesEnqueued += 1
         lastPTSSeconds = pts.seconds
+        lastSampleDuration = timing.duration
         if !firstFrameLogged {
             firstFrameLogged = true
             DiagLog.log("拼图 首帧入队：canvas=\(Int(canvasSize.width))x\(Int(canvasSize.height)) sources=\(sources.count) pts=\(String(format: "%.3f", pts.seconds))")
@@ -396,11 +444,13 @@ extension CompositePipEngine: AVPictureInPictureSampleBufferPlaybackDelegate {
         let paused: Bool
         let basis: String
         if let fp = focusPlayer {
-            paused = fp.timeControlStatus != .playing
+            // v1.2.4：只认 .paused 为暂停。.waitingToPlayAtSpecifiedRate 是缓冲中（115 的 HLS 常态），
+            // 旧判法把 waiting 也算 paused（rate=1.0 却回 true），系统在这种时刻采样到 paused 会拒启（-1001 嫌疑①）
+            paused = fp.timeControlStatus == .paused
             basis = "焦点格 rate=\(fp.rate) timeControlStatus=\(fp.timeControlStatus.rawValue)"
         } else {
-            paused = sources.allSatisfy { $0.player.timeControlStatus != .playing }
-            basis = "无焦点格，全 \(sources.count) 格皆非 playing=\(paused)"
+            paused = sources.allSatisfy { $0.player.timeControlStatus == .paused }
+            basis = "无焦点格，全 \(sources.count) 格皆 paused=\(paused)"
         }
         if paused != lastPausedAnswer {
             lastPausedAnswer = paused
@@ -432,10 +482,14 @@ extension CompositePipEngine: AVPictureInPictureControllerDelegate {
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         let e = error as NSError
         DiagLog.log("拼图 delegate failedToStart：\(error.localizedDescription)（domain=\(e.domain) code=\(e.code)）")
+        DispatchQueue.main.async { [weak self] in self?.restoreHostViewOrder(reason: "failedToStart") }
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         DiagLog.log("拼图 delegate didStop")
-        DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
+        DispatchQueue.main.async { [weak self] in
+            self?.restoreHostViewOrder(reason: "didStop")
+            self?.onStateChange?()
+        }
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
         DiagLog.log("拼图 delegate restoreUserInterface 询问 → 回 true")
