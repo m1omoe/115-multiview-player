@@ -29,6 +29,13 @@ import QuartzCore
 /// v1.2.11 残留问题修：didStart 后 0.14 秒焦点格被系统暂停、isPlaybackPaused 读瞬时状态
 /// 答 true 致 PiP 呈暂停状——本版暂停判定改按焦点格播放意图（isPausedByUser）回答；
 /// 焦点登记改整格（setFocusCell）；didStart 后由 AppState 跑后台对账把意图在播的格拉回。
+/// v1.2.12 修「拼图 PiP 播一会掉帧卡」（v1.2.11 真机日志实证：帧汇总推算泵速起步约
+/// 26.7 帧/秒、播一段后掉到约 9.1 帧/秒，lastPTS 20.7 秒墙钟只走约 6 秒，呈慢动作式
+/// 卡顿；解码侧无异常、rendererStatus 恒 1）：判断泵的 CADisplayLink 驱动在后台久了
+/// 被系统限速、tick 塌方——①泵驱动换 DispatchSourceTimer（30Hz、专用串行队列，不吃
+/// vsync 限速），帧计数 PTS 口径不变；②降合成成本：画布长边上限 960px 等比缩放，
+/// 四路都无新帧时复用上一帧成品图入队省一次合成（入队节拍不停）；③帧汇总行补记
+/// 区间实测帧率，真机可直接读掉帧曲线。App 内拼图预览与 PiP 共用同一泵同一图层。
 final class CompositePipEngine: NSObject {
     static let shared = CompositePipEngine()
 
@@ -53,7 +60,12 @@ final class CompositePipEngine: NSObject {
     private var sources: [Source] = []
     private var canvasSize = CGSize(width: 1280, height: 720)
     private var configKey = ""
-    private var displayLink: CADisplayLink?
+    /// 拼图泵（v1.2.12）：DispatchSourceTimer 30Hz 挂专用串行队列驱动 tick——
+    /// 原 CADisplayLink 是 vsync 驱动，App 进后台（PiP 存活）久了被系统限速、泵速塌方
+    private var pumpTimer: DispatchSourceTimer?
+    private let pumpQueue = DispatchQueue(label: "mv115.composite.pump", qos: .userInteractive)
+    /// 最近一帧的合成成品图：四路都无新帧时直接复用它入队，省一次合成（v1.2.12）
+    private var lastComposedBuffer: CVPixelBuffer?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var bufferPool: CVPixelBufferPool?
     /// format description 缓存：按画布尺寸只建一份复用，尺寸变了才重建（跨管线重建也复用）
@@ -63,6 +75,8 @@ final class CompositePipEngine: NSObject {
     private var framesEnqueued = 0
     private var firstFrameLogged = false
     private var lastFrameSummaryAt: CFTimeInterval = 0
+    /// 上次帧汇总时的累计入队数（v1.2.12 区间实测帧率用：增量 ÷ 区间墙钟秒数）
+    private var lastSummaryFrameCount = 0
     private var lastRendererStatus: AVQueuedSampleBufferRenderingStatus = .unknown
     /// 帧计数 PTS（清单③）：帧序号自增、timescale 30；控制器存活期内不归零（保单调）
     private var frameCounter: Int64 = 0
@@ -146,8 +160,24 @@ final class CompositePipEngine: NSObject {
 
     /// 按槽位配置管线。结构未变时直接返回，不重建。
     func configure(slots: [(player: AVPlayer, rect: CGRect)], canvas: CGSize) {
-        lastConfig = (slots: slots, canvas: canvas)
-        let key = "\(Int(canvas.width))x\(Int(canvas.height))|" + slots.map {
+        // v1.2.12 降合成成本：画布长边上限 960px 等比缩放（槽位同步缩放）——1920×1080 像素量
+        // 降 75%、1280×720 降约 44%，PiP 小窗与 App 内预览都足够，后台逐帧合成负担随之下降。
+        // 缩放是幂等的：lastConfig/deferredConfig 存的已是缩放后参数，补跑 configure 时 scale=1。
+        let maxEdge: CGFloat = 960
+        let longest = max(canvas.width, canvas.height)
+        let scale = longest > maxEdge ? maxEdge / longest : 1
+        let effCanvas = scale < 1
+            ? CGSize(width: (canvas.width * scale).rounded(), height: (canvas.height * scale).rounded())
+            : canvas
+        let effSlots: [(player: AVPlayer, rect: CGRect)] = scale < 1 ? slots.map {
+            (player: $0.player, rect: CGRect(x: $0.rect.minX * scale, y: $0.rect.minY * scale,
+                                             width: $0.rect.width * scale, height: $0.rect.height * scale))
+        } : slots
+        if scale < 1 {
+            DiagLog.log("拼图 画布缩放：原始 \(Int(canvas.width))x\(Int(canvas.height)) → \(Int(effCanvas.width))x\(Int(effCanvas.height))（长边上限 960 等比缩放，v1.2.12 降合成成本）")
+        }
+        lastConfig = (slots: effSlots, canvas: effCanvas)
+        let key = "\(Int(effCanvas.width))x\(Int(effCanvas.height))|" + effSlots.map {
             "\(ObjectIdentifier($0.player).hashValue)@\(Int($0.rect.minX)),\(Int($0.rect.minY)),\(Int($0.rect.width)),\(Int($0.rect.height))"
         }.joined(separator: ";")
         if key == configKey, !sources.isEmpty || deferredConfig != nil {
@@ -155,14 +185,14 @@ final class CompositePipEngine: NSObject {
         }
         teardownPipeline()
         configKey = key
-        canvasSize = canvas
+        canvasSize = effCanvas
         guard let layer = displayLayer else {
             // 宿主视图还没挂载（backing layer 不存在）：存参数延后，attachHostLayer 时补跑
-            deferredConfig = (slots: slots, canvas: canvas)
-            DiagLog.log("拼图 configure：宿主层未挂载，延后配置（等 backing layer 挂载后补跑）slots=\(slots.count)")
+            deferredConfig = (slots: effSlots, canvas: effCanvas)
+            DiagLog.log("拼图 configure：宿主层未挂载，延后配置（等 backing layer 挂载后补跑）slots=\(effSlots.count)")
             return
         }
-        sources = slots.map { Source(player: $0.player, rect: $0.rect) }
+        sources = effSlots.map { Source(player: $0.player, rect: $0.rect) }
         for s in sources { attach(s) }
         setupPoolAndFormat()
         // 清单③：帧计数 PTS 方案不用 controlTimebase——v1.2.6 设过的 host-clock timebase 在此清掉
@@ -172,8 +202,8 @@ final class CompositePipEngine: NSObject {
         } else {
             DiagLog.log("拼图 configure：controlTimebase=nil（帧计数 PTS 方案）")
         }
-        startLink()
-        DiagLog.log("拼图 configure 完成：管线已启动，控制器待首帧入队后创建 slots=\(slots.count) canvas=\(Int(canvas.width))x\(Int(canvas.height))")
+        startPump()
+        DiagLog.log("拼图 configure 完成：管线已启动，控制器待首帧入队后创建 slots=\(effSlots.count) canvas=\(Int(effCanvas.width))x\(Int(effCanvas.height))")
     }
 
     /// 模式切走/总开关关/参与格不足时全拆（含拼图 PiP 控制器）
@@ -187,6 +217,14 @@ final class CompositePipEngine: NSObject {
     }
 
     private func teardownPipeline() {
+        // v1.2.12：先停泵并等在途 tick 收尾，再动任何管线状态——tick 已改在泵队列上跑，
+        // 与主线程的状态变更（framesEnqueued/lastComposedBuffer/sources 等）不能交叠。
+        // 本函数只从主线程调用（configure/teardown/宿主层挂载），切勿在泵队列上调用（会自死锁）。
+        if let timer = pumpTimer {
+            timer.cancel()
+            pumpTimer = nil
+            pumpQueue.sync {}
+        }
         if !sources.isEmpty {
             DiagLog.log("拼图管线拆除：sources=\(sources.count) 累计入队=\(framesEnqueued) 帧")
         }
@@ -207,8 +245,9 @@ final class CompositePipEngine: NSObject {
         framesEnqueued = 0
         firstFrameLogged = false
         lastFrameSummaryAt = 0
+        lastSummaryFrameCount = 0
+        lastComposedBuffer = nil
         deferredConfig = nil
-        displayLink?.invalidate(); displayLink = nil
         for s in sources { detach(s) }
         sources = []
         bufferPool = nil
@@ -259,15 +298,22 @@ final class CompositePipEngine: NSObject {
         DiagLog.log("拼图 formatDescription：新建并缓存（canvas=\(Int(canvasSize.width))x\(Int(canvasSize.height))）")
     }
 
-    private func startLink() {
-        guard displayLink == nil else { return }
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-        link.add(to: .main, forMode: .common)
-        displayLink = link
+    /// 启动拼图泵（v1.2.12）：DispatchSourceTimer 30Hz 挂 pumpQueue 驱动 tick。
+    /// 不再用 CADisplayLink：它是 vsync 驱动，App 进后台（PiP 存活）后回调被系统限速/暂停，
+    /// v1.2.11 真机日志实证泵速从约 27 帧/秒塌到约 9 帧/秒；定时器挂在专用串行队列上不吃这限速。
+    private func startPump() {
+        guard pumpTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: pumpQueue)
+        timer.schedule(deadline: .now() + .nanoseconds(33_333_333),
+                       repeating: .nanoseconds(33_333_333), leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in self?.tick() }
+        timer.resume()
+        pumpTimer = timer
     }
 
-    @objc private func tick() {
+    /// 泵 tick（在 pumpQueue 上执行）：拉帧 → 合成（或复用上帧）→ 帧计数 PTS 入队。
+    /// 控制器创建是 UI 侧对象，仍回主线程做（见 framesEnqueued == 1 处）。
+    private func tick() {
         guard !sources.isEmpty, let pool = bufferPool, let fd = formatDescription,
               displayLayer != nil, let renderer = renderer else { return }
         // 格子换片/切画质后 currentItem 变了：把 output 迁到新 item，旧帧作废
@@ -290,10 +336,20 @@ final class CompositePipEngine: NSObject {
         }
         if renderer.status == .failed { renderer.flush(); return }
         guard renderer.isReadyForMoreMediaData else { return }
-        var out: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess,
-              let out else { return }
-        compose(into: out)
+        // v1.2.12：先拉帧再决定合成与否——四路都无新帧时复用上一帧成品图入队，省一次合成；
+        // 但入队节拍不许停：PiP 时间线（帧计数 PTS）靠持续入队推进，停入队即冻帧
+        let anyNew = pullFrames()
+        let imageBuffer: CVPixelBuffer
+        if anyNew || lastComposedBuffer == nil {
+            var out: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess,
+                  let out else { return }
+            compose(into: out)
+            lastComposedBuffer = out
+            imageBuffer = out
+        } else {
+            imageBuffer = lastComposedBuffer! // else 分支前提：上一帧成品图必在
+        }
         // 清单③：PTS 用帧计数（帧序号/30s），duration 1/30，DTS invalid，无 controlTimebase——
         // 与已出货的 Agora 等样本缓冲 PiP 同款时间戳方案；帧序号只增，单调天然成立
         frameCounter += 1
@@ -303,7 +359,7 @@ final class CompositePipEngine: NSObject {
             presentationTimeStamp: pts,
             decodeTimeStamp: .invalid)
         var sb: CMSampleBuffer?
-        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: out,
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: imageBuffer,
                                                        formatDescription: fd, sampleTiming: &timing,
                                                        sampleBufferOut: &sb) == noErr,
               let sb else { return }
@@ -314,30 +370,50 @@ final class CompositePipEngine: NSObject {
             firstFrameLogged = true
             DiagLog.log("拼图 首帧入队：canvas=\(Int(canvasSize.width))x\(Int(canvasSize.height)) sources=\(sources.count) pts=\(String(format: "%.3f", pts.seconds)) PTS来源=帧计数（timescale 30，无 controlTimebase）")
         }
-        // 控制器延后创建：首帧已入队、层已在渲染后才建（清单外的既有口径，v1.2.6 起）
-        if framesEnqueued == 1 { createPipControllerIfNeeded() }
+        // 控制器延后创建：首帧已入队、层已在渲染后才建（清单外的既有口径，v1.2.6 起）；
+        // v1.2.12 起 tick 在泵队列上，控制器创建回主线程做
+        if framesEnqueued == 1 {
+            DispatchQueue.main.async { [weak self] in self?.createPipControllerIfNeeded() }
+        }
         let now = CACurrentMediaTime()
         if lastFrameSummaryAt == 0 {
             lastFrameSummaryAt = now
+            lastSummaryFrameCount = framesEnqueued
         } else if now - lastFrameSummaryAt >= 5 {
+            // v1.2.12：区间实测帧率 = 本区间入队增量 ÷ 区间墙钟秒数（一位小数），掉帧曲线直接可读
+            let elapsed = now - lastFrameSummaryAt
+            let fps = elapsed > 0 ? Double(framesEnqueued - lastSummaryFrameCount) / elapsed : 0
             var line = "拼图 帧汇总：累计入队 \(framesEnqueued) 帧，lastPTS=\(String(format: "%.3f", lastFramePTS.seconds))，rendererStatus=\(renderer.status.rawValue)，ready=\(renderer.isReadyForMoreMediaData)"
             if pipController != nil { line += "，拼图PiP possible=\(pipPossible) active=\(pipActive)" }
+            line += "，区间实测帧率=\(String(format: "%.1f", fps))"
             DiagLog.log(line)
             lastFrameSummaryAt = now
+            lastSummaryFrameCount = framesEnqueued
         }
     }
 
-    private func compose(into out: CVPixelBuffer) {
-        let W = canvasSize.width, H = canvasSize.height
-        var canvas = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1))
-            .cropped(to: CGRect(x: 0, y: 0, width: W, height: H))
+    /// 从各格 videoOutput 拉新帧进 lastBuffer（v1.2.12 从 compose 拆出）；
+    /// 返回本 tick 是否有任意一格拿到了新像素帧——全无新帧时 tick 复用上一帧成品图、不再合成
+    private func pullFrames() -> Bool {
         let host = CACurrentMediaTime()
+        var anyNew = false
         for s in sources {
             let itemTime = s.output.itemTime(forHostTime: host)
             if s.output.hasNewPixelBuffer(forItemTime: itemTime),
                let pb = s.output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
                 s.lastBuffer = pb
+                anyNew = true
             }
+        }
+        return anyNew
+    }
+
+    /// 把各格 lastBuffer 按槽位等比填充拼进画布（帧的拉取已由 pullFrames 完成）
+    private func compose(into out: CVPixelBuffer) {
+        let W = canvasSize.width, H = canvasSize.height
+        var canvas = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1))
+            .cropped(to: CGRect(x: 0, y: 0, width: W, height: H))
+        for s in sources {
             guard let pb = s.lastBuffer else { continue } // 无帧的格留黑
             // 槽位是左上原点（y 向下），CI 是左下原点：翻 y
             let rect = CGRect(x: s.rect.minX, y: H - s.rect.maxY, width: s.rect.width, height: s.rect.height)
@@ -355,7 +431,7 @@ final class CompositePipEngine: NSObject {
 
     // MARK: 拼图画中画（v1.2.9 按调研清单回归）
 
-    /// 控制器延后创建：首帧入队后由 tick 调用。清单②：requiresLinearPlayback=true，
+    /// 控制器延后创建：首帧入队后由 tick 回主线程调用。清单②：requiresLinearPlayback=true，
     /// 创建后立即调 invalidatePlaybackState()；自动标记按路由期望值应用。
     private func createPipControllerIfNeeded() {
         guard pipController == nil, !pipCreateAttempted else { return }
