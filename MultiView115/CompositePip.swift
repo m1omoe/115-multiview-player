@@ -60,6 +60,12 @@ final class CompositePipEngine: NSObject {
     private var pollTimer: Timer?
     private var lastPolledPossible: Bool?
     private var lastPolledActive: Bool?
+    /// 最近一帧的入队 PTS（CACurrentMediaTime 锚点秒数）：供 start 全量状态与帧汇总核对 PTS 在走
+    private var lastPTSSeconds: Double?
+    /// isPlaybackPaused 上次应答（只在变化时记日志，免刷屏）
+    private var lastPausedAnswer: Bool?
+    /// 宿主视图弱引用：start 全量状态要读它的 isHidden/alpha
+    weak var hostView: CompositeHostView?
     /// 宿主视图上报的 frame 与是否在窗口里（轮询日志用；CALayer 无公开 window 属性，看宿主视图的）
     private(set) var hostFrame: CGRect = .zero
     private(set) var hostInWindow = false
@@ -89,7 +95,8 @@ final class CompositePipEngine: NSObject {
         sources = slots.map { Source(player: $0.player, rect: $0.rect) }
         for s in sources { attach(s) }
         setupPoolAndFormat()
-        setupTimebaseIfNeeded()
+        // v1.2.3：不再自设 host-clock controlTimebase，用图层默认时间线；入队 PTS 以 CACurrentMediaTime() 锚定
+        DiagLog.log("拼图 configure：controlTimebase 不设（图层默认时间线），PTS 锚点 CACurrentMediaTime")
         guard AVPictureInPictureController.isPictureInPictureSupported() else {
             DiagLog.log("拼图 configure：系统不支持 PiP，未建控制器 slots=\(slots.count)")
             return
@@ -130,6 +137,8 @@ final class CompositePipEngine: NSObject {
         framesEnqueued = 0
         firstFrameLogged = false
         lastFrameSummaryAt = 0
+        lastPTSSeconds = nil
+        lastPausedAnswer = nil
         stopPolling()
         displayLink?.invalidate(); displayLink = nil
         possibleObservation?.invalidate(); possibleObservation = nil
@@ -201,6 +210,8 @@ final class CompositePipEngine: NSObject {
             return
         }
         CellController.stopAnySinglePip() // 全局只许一个 PiP：先停单格那路
+        let layerReady: Bool? = if #available(iOS 17.4, *) { displayLayer.isReadyForDisplay } else { nil }
+        DiagLog.log("拼图 start 全量状态：possible=\(ctrl.isPictureInPicturePossible) active=\(ctrl.isPictureInPictureActive) layerStatus=\(displayLayer.status.rawValue) layerError=\(displayLayer.error?.localizedDescription ?? "无") layerReady=\(layerReady.map { "\($0)" } ?? "n/a") 累计入队=\(framesEnqueued) lastPTS=\(lastPTSSeconds.map { String(format: "%.3f", $0) } ?? "无") controlTimebase=\(displayLayer.controlTimebase != nil ? "已设" : "未设") hostHidden=\(hostView.map { "\($0.isHidden)" } ?? "hostView=nil") hostAlpha=\(hostView.map { String(format: "%.2f", $0.alpha) } ?? "hostView=nil")")
         DiagLog.log("拼图 start：已调用 startPictureInPicture")
         ctrl.startPictureInPicture()
     }
@@ -246,17 +257,6 @@ final class CompositePipEngine: NSObject {
         formatDescription = fd
     }
 
-    private func setupTimebaseIfNeeded() {
-        guard displayLayer.controlTimebase == nil else { return }
-        var tb: CMTimebase?
-        if CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb) == noErr,
-           let tb {
-            CMTimebaseSetTime(tb, time: .zero)
-            CMTimebaseSetRate(tb, rate: 1.0)
-            displayLayer.controlTimebase = tb
-        }
-    }
-
     private func startLink() {
         guard displayLink == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(tick))
@@ -291,9 +291,11 @@ final class CompositePipEngine: NSObject {
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess,
               let out else { return }
         compose(into: out)
+        // PTS 以 CACurrentMediaTime() 单调时钟锚定，与图层默认时间线（未设 controlTimebase）一致
+        let pts = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 90000)
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            presentationTimeStamp: pts,
             decodeTimeStamp: .invalid)
         var sb: CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: out,
@@ -302,15 +304,16 @@ final class CompositePipEngine: NSObject {
               let sb else { return }
         displayLayer.enqueue(sb)
         framesEnqueued += 1
+        lastPTSSeconds = pts.seconds
         if !firstFrameLogged {
             firstFrameLogged = true
-            DiagLog.log("拼图 首帧入队：canvas=\(Int(canvasSize.width))x\(Int(canvasSize.height)) sources=\(sources.count)")
+            DiagLog.log("拼图 首帧入队：canvas=\(Int(canvasSize.width))x\(Int(canvasSize.height)) sources=\(sources.count) pts=\(String(format: "%.3f", pts.seconds))")
         }
         let now = CACurrentMediaTime()
         if lastFrameSummaryAt == 0 {
             lastFrameSummaryAt = now
         } else if now - lastFrameSummaryAt >= 5 {
-            DiagLog.log("拼图 帧汇总：累计入队 \(framesEnqueued) 帧，layerStatus=\(displayLayer.status.rawValue)，ready=\(displayLayer.isReadyForMoreMediaData)")
+            DiagLog.log("拼图 帧汇总：累计入队 \(framesEnqueued) 帧，lastPTS=\(String(format: "%.3f", pts.seconds))，layerStatus=\(displayLayer.status.rawValue)，ready=\(displayLayer.isReadyForMoreMediaData)")
             lastFrameSummaryAt = now
         }
     }
@@ -345,25 +348,72 @@ final class CompositePipEngine: NSObject {
 // MARK: 样本缓冲 PiP 播放委托：播放意图转发给各源 player，时间范围/暂停态看焦点格
 
 extension CompositePipEngine: AVPictureInPictureSampleBufferPlaybackDelegate {
+    /// CMTime 日志描述：indefinite / ±inf / invalid 明示，不让无效值伪装成数字
+    private func describeTime(_ t: CMTime) -> String {
+        if t.isPositiveInfinity { return "+inf" }
+        if t.isNegativeInfinity { return "-inf" }
+        if t.isIndefinite { return "indefinite" }
+        if !t.isValid { return "invalid" }
+        return String(format: "%.3f", t.seconds)
+    }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
+        DiagLog.log("拼图 delegate setPlaying：playing=\(playing)（焦点格 rate=\(focusPlayer.map { "\($0.rate)" } ?? "nil")，转发 \(sources.count) 格）")
         for s in sources { if playing { s.player.play() } else { s.player.pause() } }
         DispatchQueue.main.async { [weak self] in self?.onSetPlaying?(playing) }
     }
     func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
-        if let item = focusPlayer?.currentItem {
-            let d = item.duration
-            if d.isNumeric && !d.isIndefinite && d.seconds > 0 {
-                return CMTimeRange(start: .zero, duration: d)
-            }
+        guard let item = focusPlayer?.currentItem else {
+            DiagLog.log("拼图 delegate timeRange：分支=兜底（无焦点 item） 返回 start=0.000 duration=+inf")
+            return CMTimeRange(start: .zero, duration: .positiveInfinity)
         }
-        return CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity) // 直播式（HLS 时长不定）
+        // ① 优先 seekable 范围：115 的 HLS item.duration 常为 indefinite，但 seekable 通常是有限实数；
+        //    旧写法直接拿 indefinite duration 拼范围、或兜底 start=-inf，都可能被系统判无效而拒启（-1001）
+        let ranges = item.seekableTimeRanges.map { $0.timeRangeValue }
+        let valid = ranges.filter { $0.start.isValid && $0.start.isNumeric && $0.duration.isValid && $0.duration.isNumeric && $0.duration.seconds > 0 }
+        if !valid.isEmpty {
+            var start = valid[0].start
+            var end = CMTimeRangeGetEnd(valid[0])
+            for r in valid.dropFirst() {
+                if r.start.seconds < start.seconds { start = r.start }
+                let e = CMTimeRangeGetEnd(r)
+                if e.seconds > end.seconds { end = e }
+            }
+            let result = CMTimeRange(start: start, duration: CMTimeSubtract(end, start))
+            DiagLog.log("拼图 delegate timeRange：分支=seekable（\(valid.count)/\(ranges.count) 段有效） 返回 start=\(describeTime(result.start)) duration=\(describeTime(result.duration))")
+            return result
+        }
+        // ② duration 为有限正数时用 (0, duration)
+        let d = item.duration
+        if d.isValid && d.isNumeric && !d.isIndefinite && d.seconds > 0 {
+            DiagLog.log("拼图 delegate timeRange：分支=duration 返回 start=0.000 duration=\(describeTime(d))")
+            return CMTimeRange(start: .zero, duration: d)
+        }
+        // ③ 兜底：(0, +inf)，不再用 -inf 起点
+        DiagLog.log("拼图 delegate timeRange：分支=兜底 返回 start=0.000 duration=+inf（item.duration=\(describeTime(d)) seekable=\(ranges.count) 段）")
+        return CMTimeRange(start: .zero, duration: .positiveInfinity)
     }
     func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
-        if let fp = focusPlayer { return fp.timeControlStatus != .playing }
-        return sources.allSatisfy { $0.player.timeControlStatus != .playing }
+        let paused: Bool
+        let basis: String
+        if let fp = focusPlayer {
+            paused = fp.timeControlStatus != .playing
+            basis = "焦点格 rate=\(fp.rate) timeControlStatus=\(fp.timeControlStatus.rawValue)"
+        } else {
+            paused = sources.allSatisfy { $0.player.timeControlStatus != .playing }
+            basis = "无焦点格，全 \(sources.count) 格皆非 playing=\(paused)"
+        }
+        if paused != lastPausedAnswer {
+            lastPausedAnswer = paused
+            DiagLog.log("拼图 delegate isPlaybackPaused → \(paused)（\(basis)）")
+        }
+        return paused
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
-        guard let fp = focusPlayer, fp.currentItem != nil else { completionHandler(); return }
+        guard let fp = focusPlayer, fp.currentItem != nil else {
+            DiagLog.log("拼图 delegate skipByInterval：interval=\(describeTime(skipInterval)) 无焦点 item，直接完成")
+            completionHandler(); return
+        }
+        DiagLog.log("拼图 delegate skipByInterval：interval=\(describeTime(skipInterval)) 焦点格当前=\(String(format: "%.3f", fp.currentTime().seconds))")
         fp.seek(to: fp.currentTime() + skipInterval, toleranceBefore: .zero, toleranceAfter: .zero) { _ in completionHandler() }
     }
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
@@ -400,6 +450,7 @@ final class CompositeHostView: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         layer.addSublayer(CompositePipEngine.shared.displayLayer)
+        CompositePipEngine.shared.hostView = self
     }
     required init?(coder: NSCoder) { fatalError() }
     override func layoutSubviews() {
