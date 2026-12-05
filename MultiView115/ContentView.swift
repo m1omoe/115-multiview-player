@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var app: AppState
+    @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 0
     var body: some View {
         Group {
@@ -35,6 +36,7 @@ struct ContentView: View {
                 .padding()
             }
         }
+        .onChange(of: scenePhase) { _, newPhase in app.handleScenePhase(newPhase) }
         .sheet(isPresented: $app.showLogin) {
             LoginSheet(isVerification: false)
         }

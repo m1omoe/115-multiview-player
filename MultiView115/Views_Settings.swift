@@ -1,5 +1,15 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
+
+/// 系统分享面板（导出诊断日志用）
+struct ActivityView: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
 
 struct BackupDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
@@ -24,6 +34,7 @@ struct SettingsView: View {
     @State private var showImportConfirm = false
     @State private var statusText = ""
     @State private var showLogoutConfirm = false
+    @State private var showDiagShare = false
 
     var body: some View {
         NavigationStack {
@@ -58,12 +69,22 @@ struct SettingsView: View {
                     Button("清除全部排除标记") { store.clearExclusions() }
                     Button("清除最近目录") { store.clearRecent() }
                 }
+                Section(header: Text("诊断日志"), footer: Text("记录画中画路由、拼图管线与单格控制器状态（不含账号与登录信息）。画中画等功能出问题时，导出日志发回即可定位。")) {
+                    Button("导出日志（分享）") {
+                        DiagLog.shared.flush()
+                        showDiagShare = true
+                    }
+                    Button("清除日志", role: .destructive) { DiagLog.shared.clear() }
+                }
                 Section(header: Text("关于"), footer: Text("播放走115官方 m3u8 HLS 流 + AVPlayer 硬解（VideoToolbox）。登录在115官方网页完成，本App不收集、不保存你的账号密码。未转码完成的视频没有 m3u8 流，脚本与本App都无法播放。")) {
                     LabeledContent("版本", value: "1.0 （复刻脚本 v2.0.24）")
                     LabeledContent("最低系统", value: "iOS 17")
                 }
             }
             .navigationTitle("设置")
+            .sheet(isPresented: $showDiagShare) {
+                ActivityView(items: [DiagLog.fileURL])
+            }
             .alert("退出登录？", isPresented: $showLogoutConfirm) {
                 Button("退出", role: .destructive) { app.logout() }
                 Button("取消", role: .cancel) {}

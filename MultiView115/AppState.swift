@@ -93,12 +93,16 @@ final class AppState: ObservableObject {
     }
     func updateSettings(_ mutate: (inout PlayerSettings) -> Void) {
         var s = store.data.settings
+        let oldPipEnabled = s.pipEnabled, oldPipMode = s.pipMode
         mutate(&s)
         // 归一化（脚本 normalizePlayerSettings）
         if ![2, 4, 6, 9, 12].contains(s.layoutCount) { s.layoutCount = 4 }
         s.dualSmallCount = max(1, min(7, s.dualSmallCount))
         store.data.settings = s
         store.save()
+        if s.pipEnabled != oldPipEnabled || s.pipMode != oldPipMode {
+            DiagLog.log("设置变更：pipEnabled \(oldPipEnabled)→\(s.pipEnabled)，pipMode \(oldPipMode.rawValue)→\(s.pipMode.rawValue)")
+        }
         applyLayoutSettings()
     }
     /// 只有一路出声：audioSourceIndex 指定格，否则焦点格，否则第一格
@@ -137,12 +141,24 @@ final class AppState: ObservableObject {
     }
     private func updatePipRouting(audioIdx: Int) {
         let engine = CompositePipEngine.shared
-        if engine.isActive { return } // 拼图会话进行中不动管线，会话结束回调会重新路由
+        let contentCount = visibleCells.filter { $0.item != nil }.count
+        let routeCtx = "pipEnabled=\(settings.pipEnabled) mode=\(settings.pipMode.rawValue) 内容格=\(contentCount) 放大态=\(focusIndex != nil)"
+        if engine.isActive {
+            DiagLog.log("PiP 路由：跳过（拼图会话进行中）\(routeCtx)")
+            return // 拼图会话进行中不动管线，会话结束回调会重新路由
+        }
         if compositePipApplicable {
+            DiagLog.log("PiP 路由：走拼图预热 \(routeCtx)")
             for cell in visibleCells { cell.setPipAutoStart(false) } // 单格自动标记全关，避免两路抢
             let (canvas, slots) = compositeLayout()
             engine.configure(slots: slots, canvas: canvas, focusPlayer: compositeFocusPlayer(), autoStart: true)
         } else {
+            let decision: String
+            if !settings.pipEnabled { decision = "全关（总开关关）" }
+            else if settings.pipMode == .mosaic && focusIndex != nil { decision = "走单格（放大态退化）" }
+            else if settings.pipMode == .mosaic { decision = "走单格（拼图内容格不足2）" }
+            else { decision = "走单格" }
+            DiagLog.log("PiP 路由：\(decision) \(routeCtx)")
             engine.teardown()
             updatePipAutoTarget(audioIdx: audioIdx)
         }
@@ -194,10 +210,53 @@ final class AppState: ObservableObject {
         }
         return (canvas, slots)
     }
-    /// 格子菜单的画中画按钮（拼图模式）：未开则开（引擎内部先停单格 PiP），已开则关
+    /// 格子菜单的画中画按钮（拼图模式）：未开则开，已开则关；拼图不可用时兜底退单格
     func toggleCompositePip() {
         let engine = CompositePipEngine.shared
-        if engine.isActive { engine.stop() } else { engine.start() }
+        if engine.isActive {
+            DiagLog.log("拼图 PiP：手动停止")
+            engine.stop()
+        } else {
+            startCompositeOrFallback(reason: "手动按钮")
+        }
+    }
+    /// 拼图启动：合成控制器不存在或 possible=false 时，立刻退回焦点/出声格的单格 PiP 启动
+    func startCompositeOrFallback(reason: String) {
+        let engine = CompositePipEngine.shared
+        if engine.pipController != nil && engine.isPossible {
+            DiagLog.log("PiP 启动[\(reason)]：拼图路")
+            engine.start()
+        } else {
+            let why = engine.pipController == nil ? "合成控制器为 nil" : "合成 possible=false"
+            DiagLog.log("PiP 启动[\(reason)]：拼图不可用（\(why)），兜底单格")
+            startSinglePipFallback(reason: reason)
+        }
+    }
+    /// 兜底单格启动：出声格 → 焦点格 → 正在播的格 → 任意有内容格，逐个试直接 start。
+    /// 单格自动标记此前被拼图路由关掉，不影响这里的直接启动调用。
+    func startSinglePipFallback(reason: String) {
+        var order: [Int] = []
+        if visibleCells.indices.contains(lastAudioIndex) { order.append(lastAudioIndex) }
+        if let f = focusIndex, visibleCells.indices.contains(f), !order.contains(f) { order.append(f) }
+        for (i, c) in visibleCells.enumerated() where c.item != nil && c.isPlayingNow && !order.contains(i) { order.append(i) }
+        for (i, c) in visibleCells.enumerated() where c.item != nil && !order.contains(i) { order.append(i) }
+        for i in order {
+            DiagLog.log("PiP 兜底[\(reason)]：试单格#\(i) possible=\(visibleCells[i].isPipPossible)")
+            if visibleCells[i].startPip() { return }
+        }
+        DiagLog.log("PiP 兜底[\(reason)]：所有候选格都未能启动单格 PiP")
+    }
+    /// scenePhase 变化（ContentView 转发）：记日志；切后台时若应走拼图却不可用，兜底单格启动
+    func handleScenePhase(_ phase: ScenePhase) {
+        DiagLog.log("scenePhase → \(phase)")
+        guard phase == .background else { return }
+        guard settings.pipEnabled else { return }
+        let engine = CompositePipEngine.shared
+        if engine.isActive || visibleCells.contains(where: { $0.isPipActive }) { return }
+        if compositePipApplicable && !engine.isPossible {
+            DiagLog.log("PiP 切后台检查：应走拼图但拼图不可用，兜底单格")
+            startSinglePipFallback(reason: "切后台自动")
+        }
     }
     func setAudioSource(_ index: Int) {
         updateSettings { $0.audioSourceIndex = ($0.audioSourceIndex == index) ? -1 : index }

@@ -126,23 +126,41 @@ final class CellController: ObservableObject, Identifiable {
     /// PlayerLayerView 拿到本格的 AVPlayerLayer 后调用；只建一次控制器
     func setupPip(layer: AVPlayerLayer) {
         guard pipController == nil else { return }
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        guard let ctrl = AVPictureInPictureController(playerLayer: layer) else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            DiagLog.log("单格#\(index) setupPip：系统不支持 PiP，跳过")
+            return
+        }
+        guard let ctrl = AVPictureInPictureController(playerLayer: layer) else {
+            DiagLog.log("单格#\(index) setupPip：控制器创建失败（init 返回 nil）")
+            return
+        }
         pipController = ctrl
         PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: pipAutoStartDesired)   // ObjC 实现，理由见 PipAutoStart.h
+        DiagLog.log("单格#\(index) PiP 控制器已创建，应用自动标记 canStart=\(pipAutoStartDesired)")
         refreshPipState()
     }
     /// 设置本格是否为自动画中画目标：上滑回主屏/切到其他 App 时目标格自动弹画中画（系统「自动开启画中画」开时生效）
     func setPipAutoStart(_ enabled: Bool) {
+        let changed = enabled != pipAutoStartDesired
         pipAutoStartDesired = enabled
-        if let ctrl = pipController { PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: enabled) }
+        if let ctrl = pipController {
+            PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: enabled)
+            if changed { DiagLog.log("单格#\(index) 自动标记写入 canStart=\(enabled)") }
+        } else if changed {
+            DiagLog.log("单格#\(index) 自动标记期望值变更为 \(enabled)（控制器未建，待 setupPip 应用）")
+        }
     }
     /// 当前是否真在播放（自动 PiP 目标兜底挑选时用）
     var isPlayingNow: Bool { player.timeControlStatus == .playing }
     /// 刷新 PiP 可用/活跃状态（读控制器实际值；setupPip、每条新流就绪、格子重新出现时调用）
     func refreshPipState() {
-        isPipPossible = pipController?.isPictureInPicturePossible ?? false
-        isPipActive = pipController?.isPictureInPictureActive ?? false
+        let p = pipController?.isPictureInPicturePossible ?? false
+        let a = pipController?.isPictureInPictureActive ?? false
+        if p != isPipPossible || a != isPipActive {
+            DiagLog.log("单格#\(index) refreshPipState：possible \(isPipPossible)→\(p)，active \(isPipActive)→\(a)")
+        }
+        isPipPossible = p
+        isPipActive = a
         if !isPipActive, CellController.pipOwner === self { CellController.pipOwner = nil }
     }
     /// 切换本格画中画：未开则开（先停掉其他格的 PiP，保证全局只有一个），已开则关
@@ -154,17 +172,29 @@ final class CellController: ObservableObject, Identifiable {
             startPip()
         }
     }
-    func startPip() {
-        guard let ctrl = pipController, ctrl.isPictureInPicturePossible else { return }
+    /// 直接启动本格 PiP（手动按钮与拼图兜底共用）：返回是否真的发出了启动调用
+    @discardableResult
+    func startPip() -> Bool {
+        guard let ctrl = pipController else {
+            DiagLog.log("单格#\(index) startPip：控制器为 nil，未启动")
+            return false
+        }
+        guard ctrl.isPictureInPicturePossible else {
+            DiagLog.log("单格#\(index) startPip：possible=false，未启动")
+            return false
+        }
         CompositePipEngine.shared.stopIfActive() // 全局只许一个 PiP：先停拼图那路
         if let owner = CellController.pipOwner, owner !== self { owner.stopPip() }
         CellController.pipOwner = self
         ctrl.startPictureInPicture()
+        DiagLog.log("单格#\(index) startPip：已调用 startPictureInPicture")
         isPipActive = true // 先乐观标记，下一次 refreshPipState 以实际状态校正
+        return true
     }
     /// 停掉任意一格的单格 PiP（拼图 PiP 启动前调用，保证全局只有一个 PiP）
     static func stopAnySinglePip() { pipOwner?.stopPip() }
     func stopPip() {
+        if isPipActive { DiagLog.log("单格#\(index) stopPip") }
         pipController?.stopPictureInPicture()
         isPipActive = false
         if CellController.pipOwner === self { CellController.pipOwner = nil }

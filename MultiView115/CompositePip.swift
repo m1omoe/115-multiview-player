@@ -51,6 +51,11 @@ final class CompositePipEngine: NSObject {
     private var activeObservation: NSKeyValueObservation?
     private var wasActive = false
     private var pendingTeardown = false
+    // 诊断日志用：入队帧计数、首帧标记、样本层状态轮询
+    private var framesEnqueued = 0
+    private var firstFrameLogged = false
+    private var lastFrameSummaryAt: CFTimeInterval = 0
+    private var lastLayerStatus: AVSampleBufferDisplayLayer.Status = .unknown
 
     private override init() { super.init() }
 
@@ -74,12 +79,17 @@ final class CompositePipEngine: NSObject {
         for s in sources { attach(s) }
         setupPoolAndFormat()
         setupTimebaseIfNeeded()
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            DiagLog.log("拼图 configure：系统不支持 PiP，未建控制器 slots=\(slots.count)")
+            return
+        }
         let contentSource = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
         let ctrl = AVPictureInPictureController(contentSource: contentSource) // 非 failable（与 init(playerLayer:) 不同）
         pipController = ctrl
         PipAutoStart.applyPipAutoStart(controller: ctrl, enabled: autoStart)
-        possibleObservation = ctrl.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
+        DiagLog.log("拼图 PiP 控制器创建：slots=\(slots.count) canvas=\(Int(canvas.width))x\(Int(canvas.height)) autoStart=\(autoStart)")
+        possibleObservation = ctrl.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] c, change in
+            DiagLog.log("拼图 KVO：isPictureInPicturePossible → \(change.newValue ?? c.isPictureInPicturePossible)")
             DispatchQueue.main.async { self?.onStateChange?() }
         }
         activeObservation = ctrl.observe(\.isPictureInPictureActive, options: [.new]) { [weak self] _, _ in
@@ -101,6 +111,12 @@ final class CompositePipEngine: NSObject {
     }
 
     private func teardownPipeline() {
+        if pipController != nil || !sources.isEmpty {
+            DiagLog.log("拼图管线拆除：sources=\(sources.count) wasActive=\(wasActive) 累计入队=\(framesEnqueued) 帧")
+        }
+        framesEnqueued = 0
+        firstFrameLogged = false
+        lastFrameSummaryAt = 0
         displayLink?.invalidate(); displayLink = nil
         possibleObservation?.invalidate(); possibleObservation = nil
         activeObservation?.invalidate(); activeObservation = nil
@@ -117,6 +133,7 @@ final class CompositePipEngine: NSObject {
     }
 
     private func handleActiveChange() {
+        DiagLog.log("拼图 KVO：isPictureInPictureActive → \(isActive)")
         if isActive { wasActive = true }
         onStateChange?()
         guard !isActive, wasActive else { return }
@@ -133,11 +150,22 @@ final class CompositePipEngine: NSObject {
     // MARK: 手动启停
 
     func start() {
-        guard let ctrl = pipController, ctrl.isPictureInPicturePossible else { return }
+        guard let ctrl = pipController else {
+            DiagLog.log("拼图 start：控制器为 nil，未启动")
+            return
+        }
+        guard ctrl.isPictureInPicturePossible else {
+            DiagLog.log("拼图 start：possible=false，未启动")
+            return
+        }
         CellController.stopAnySinglePip() // 全局只许一个 PiP：先停单格那路
+        DiagLog.log("拼图 start：已调用 startPictureInPicture")
         ctrl.startPictureInPicture()
     }
-    func stop() { pipController?.stopPictureInPicture() }
+    func stop() {
+        DiagLog.log("拼图 stop：调用 stopPictureInPicture active=\(isActive)")
+        pipController?.stopPictureInPicture()
+    }
     func stopIfActive() { if isActive { stop() } }
 
     // MARK: 源帧接入
@@ -146,11 +174,13 @@ final class CompositePipEngine: NSObject {
         s.attachedItem = s.player.currentItem
         s.lastBuffer = nil
         if let item = s.attachedItem { item.add(s.output) }
+        DiagLog.log("拼图 videoOutput 挂载：槽位(\(Int(s.rect.minX)),\(Int(s.rect.minY)) \(Int(s.rect.width))x\(Int(s.rect.height))) item=\(s.attachedItem == nil ? "nil" : "有")")
     }
     private func detach(_ s: Source) {
         if let item = s.attachedItem { item.remove(s.output) }
         s.attachedItem = nil
         s.lastBuffer = nil
+        DiagLog.log("拼图 videoOutput 摘除：槽位(\(Int(s.rect.minX)),\(Int(s.rect.minY)) \(Int(s.rect.width))x\(Int(s.rect.height)))")
     }
 
     private func setupPoolAndFormat() {
@@ -201,6 +231,17 @@ final class CompositePipEngine: NSObject {
             s.attachedItem = s.player.currentItem
             s.lastBuffer = nil
             if let item = s.attachedItem { item.add(s.output) }
+            DiagLog.log("拼图 videoOutput 迁移到新 item：槽位(\(Int(s.rect.minX)),\(Int(s.rect.minY))) item=\(s.attachedItem == nil ? "nil" : "有")")
+        }
+        // 样本层状态只在变化时记（失败时带 error）
+        let layerStatus = displayLayer.status
+        if layerStatus != lastLayerStatus {
+            lastLayerStatus = layerStatus
+            if layerStatus == .failed {
+                DiagLog.log("拼图 displayLayer status → failed：\(displayLayer.error?.localizedDescription ?? "无错误信息")")
+            } else {
+                DiagLog.log("拼图 displayLayer status → \(layerStatus.rawValue)")
+            }
         }
         if displayLayer.status == .failed { displayLayer.flush(); return }
         guard displayLayer.isReadyForMoreMediaData else { return }
@@ -218,6 +259,18 @@ final class CompositePipEngine: NSObject {
                                                        sampleBufferOut: &sb) == noErr,
               let sb else { return }
         displayLayer.enqueue(sb)
+        framesEnqueued += 1
+        if !firstFrameLogged {
+            firstFrameLogged = true
+            DiagLog.log("拼图 首帧入队：canvas=\(Int(canvasSize.width))x\(Int(canvasSize.height)) sources=\(sources.count)")
+        }
+        let now = CACurrentMediaTime()
+        if lastFrameSummaryAt == 0 {
+            lastFrameSummaryAt = now
+        } else if now - lastFrameSummaryAt >= 5 {
+            DiagLog.log("拼图 帧汇总：累计入队 \(framesEnqueued) 帧，layerStatus=\(displayLayer.status.rawValue)，ready=\(displayLayer.isReadyForMoreMediaData)")
+            lastFrameSummaryAt = now
+        }
     }
 
     private func compose(into out: CVPixelBuffer) {
