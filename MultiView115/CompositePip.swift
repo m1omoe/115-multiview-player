@@ -101,6 +101,16 @@ final class CompositePipEngine: NSObject {
         }
     }
 
+    /// 日志用 layerReady 取值：isReadyForDisplay 需 iOS 17.4+，部署目标 17.0 必须守卫
+    /// （v1.2.2 踩过同一坑）；低版本回退用 renderer.status 是否 .rendering 代替
+    private func layerReadyValue(_ layer: AVSampleBufferDisplayLayer?) -> Bool {
+        guard let layer else { return false }
+        if #available(iOS 17.4, *) {
+            return layer.isReadyForDisplay
+        }
+        return layer.sampleBufferRenderer.status == .rendering
+    }
+
     // MARK: 宿主层挂载（v1.2.6 backing layer 化）
 
     /// CompositeHostView 初始化时把它的 backing layer（layerClass = AVSampleBufferDisplayLayer）交进来。
@@ -349,7 +359,7 @@ final class CompositePipEngine: NSObject {
         ctrl.delegate = self
         ctrl.requiresLinearPlayback = true
         pipController = ctrl
-        DiagLog.log("拼图 PiP 控制器创建（首帧已入队）：已入队帧数=\(framesEnqueued) rendererReady=\(renderer?.isReadyForMoreMediaData ?? false) rendererStatus=\(renderer?.status.rawValue ?? -1) layerReady=\(layer.isReadyForDisplay) hostInWindow=\(hostInWindow) requiresLinearPlayback=true 控制器=\(ObjectIdentifier(ctrl))")
+        DiagLog.log("拼图 PiP 控制器创建（首帧已入队）：已入队帧数=\(framesEnqueued) rendererReady=\(renderer?.isReadyForMoreMediaData ?? false) rendererStatus=\(renderer?.status.rawValue ?? -1) layerReady=\(layerReadyValue(layer)) hostInWindow=\(hostInWindow) requiresLinearPlayback=true 控制器=\(ObjectIdentifier(ctrl))")
         PipAutoStartLog.apply(controller: ctrl, enabled: pipAutoStartDesired, tag: "拼图")
         ctrl.invalidatePlaybackState()
         DiagLog.log("拼图 PiP：控制器创建后已调 invalidatePlaybackState()")
@@ -441,7 +451,7 @@ final class CompositePipEngine: NSObject {
             return
         }
         let r = renderer
-        DiagLog.log("拼图 start#\(n) 全量状态：possible=\(ctrl.isPictureInPicturePossible) active=false rendererStatus=\(r?.status.rawValue ?? -1) rendererError=\(r?.error?.localizedDescription ?? "无") rendererReady=\(r?.isReadyForMoreMediaData ?? false) layerReady=\(displayLayer?.isReadyForDisplay ?? false) 累计入队=\(framesEnqueued) lastPTS=\(String(format: "%.3f", lastFramePTS.seconds)) controlTimebase=\(displayLayer?.controlTimebase == nil ? "nil" : "非nil") hostInWindow=\(hostInWindow) hostFrame=\(Int(hostFrame.width))x\(Int(hostFrame.height)) 焦点rate=\(focusPlayer?.rate ?? -1) 焦点tcs=\(tcsText(focusPlayer))")
+        DiagLog.log("拼图 start#\(n) 全量状态：possible=\(ctrl.isPictureInPicturePossible) active=false rendererStatus=\(r?.status.rawValue ?? -1) rendererError=\(r?.error?.localizedDescription ?? "无") rendererReady=\(r?.isReadyForMoreMediaData ?? false) layerReady=\(layerReadyValue(displayLayer)) 累计入队=\(framesEnqueued) lastPTS=\(String(format: "%.3f", lastFramePTS.seconds)) controlTimebase=\(displayLayer?.controlTimebase == nil ? "nil" : "非nil") hostInWindow=\(hostInWindow) hostFrame=\(Int(hostFrame.width))x\(Int(hostFrame.height)) 焦点rate=\(focusPlayer?.rate ?? -1) 焦点tcs=\(tcsText(focusPlayer))")
         ctrl.startPictureInPicture()
         DiagLog.log("拼图 start#\(n)：已调用 startPictureInPicture")
     }
