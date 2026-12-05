@@ -63,7 +63,7 @@ final class CompositePipEngine: NSObject {
     private var pollTimer: Timer?
     private var lastPolledPossible: Bool?
     private var lastPolledActive: Bool?
-    /// 最近一帧的入队 PTS（秒数，v1.2.6 起为 itemTime→hostTime 换算值）：供 start 全量状态与帧汇总核对 PTS 在走
+    /// 最近一帧的入队 PTS（秒数，v1.2.6 起为 host clock 盖戳值）：供 start 全量状态与帧汇总核对 PTS 在走
     private var lastPTSSeconds: Double?
     /// isPlaybackPaused 上次应答（只在变化时记日志，免刷屏）
     private var lastPausedAnswer: Bool?
@@ -80,9 +80,9 @@ final class CompositePipEngine: NSObject {
     private var lastConfig: (slots: [(player: AVPlayer, rect: CGRect)], canvas: CGSize, focusPlayer: AVPlayer?, autoStart: Bool)?
     /// v1.2.6：官方时间基——host-clock controlTimebase（configure 时设到显示层，起点=当前 host time，rate=1.0）
     private var controlTimebase: CMTimebase?
-    /// 最近一帧合成时由 videoOutput 的 itemTime→hostTime 换算得到的 PTS（入队盖戳用，不再用 tick 时刻现盖）
+    /// 预留的合成侧 PTS（现行实现恒为 nil：PTS 统一在 tick 以 host clock 盖戳）
     private var lastComposedHostPTS: CMTime?
-    /// 最近一帧 PTS 的来源（日志用："itemTime→hostTime" / "host clock 兜底"）
+    /// 最近一帧 PTS 的来源（日志用，现行恒为 "host clock"）
     private var lastPTSSource = "无"
     /// 上一帧实际入队的 PTS（保证单调递增，防换算值回退被层拒收）
     private var lastEnqueuedPTS: CMTime?
@@ -118,7 +118,7 @@ final class CompositePipEngine: NSObject {
     /// 官方时间基：host-clock controlTimebase 设到显示层（起点=当前 host time，rate=1.0）；已设则不重设
     private func setupControlTimebaseIfNeeded(_ layer: AVSampleBufferDisplayLayer) {
         if controlTimebase != nil, layer.controlTimebase != nil {
-            DiagLog.log("拼图 configure：controlTimebase 已在（host-clock），不重设；入队 PTS 来源=videoOutput itemTime→hostTime 换算")
+            DiagLog.log("拼图 configure：controlTimebase 已在（host-clock），不重设；入队 PTS 来源=host clock")
             return
         }
         let clock = CMClockGetHostTimeClock()
@@ -132,7 +132,7 @@ final class CompositePipEngine: NSObject {
         _ = CMTimebaseSetRate(tb, rate: 1.0)
         layer.controlTimebase = tb
         controlTimebase = tb
-        DiagLog.log("拼图 configure：已设 host-clock controlTimebase（起点=当前 host time，rate=1.0）；入队 PTS 来源=videoOutput itemTime→hostTime 换算")
+        DiagLog.log("拼图 configure：已设 host-clock controlTimebase（起点=当前 host time，rate=1.0）；入队 PTS 来源=host clock")
     }
 
     // MARK: 配置 / 拆除
@@ -388,8 +388,8 @@ final class CompositePipEngine: NSObject {
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess,
               let out else { return }
         compose(into: out)
-        // v1.2.6：PTS 改用 compose 时由各源 videoOutput 的 itemTime→hostTime 换算值（与 host-clock controlTimebase 同一时钟），
-        // 不再用 tick 时刻的 CACurrentMediaTime 现盖；换算不可用时以 host clock 当前时间兜底，并强制单调递增
+        // v1.2.6：PTS 直接盖 host clock 当前时间——显示层 controlTimebase 正以 host clock 为源时钟，天然自洽；
+        // 无效时重取 host clock 时间，并强制单调递增
         var pts = lastComposedHostPTS ?? CMClockGetTime(CMClockGetHostTimeClock())
         if !pts.isValid || !pts.isNumeric { pts = CMClockGetTime(CMClockGetHostTimeClock()) }
         if let last = lastEnqueuedPTS, pts <= last { pts = last + CMTime(value: 1, timescale: 30) }
@@ -427,17 +427,8 @@ final class CompositePipEngine: NSObject {
         var canvas = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1))
             .cropped(to: CGRect(x: 0, y: 0, width: W, height: H))
         let host = CACurrentMediaTime()
-        // v1.2.6：顺带把本帧的 PTS 按官方口径换算出来——各源 videoOutput 的 itemTime→hostTime，
-        // 焦点源优先，其次任意可用源；都不可用则置 nil，tick 以 host clock 兜底
-        var focusHostPTS: CMTime?
-        var anyHostPTS: CMTime?
         for s in sources {
             let itemTime = s.output.itemTime(forHostTime: host)
-            let hostPTS = s.player.hostTime(forItemTime: itemTime)
-            if hostPTS.isValid && hostPTS.isNumeric {
-                if anyHostPTS == nil { anyHostPTS = hostPTS }
-                if s.player === focusPlayer { focusHostPTS = hostPTS }
-            }
             if s.output.hasNewPixelBuffer(forItemTime: itemTime),
                let pb = s.output.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
                 s.lastBuffer = pb
@@ -454,13 +445,10 @@ final class CompositePipEngine: NSObject {
                                                         y: rect.midY - img.extent.midY))
             canvas = img.cropped(to: rect).composited(over: canvas)
         }
-        if let p = focusHostPTS ?? anyHostPTS {
-            lastComposedHostPTS = p
-            lastPTSSource = "itemTime→hostTime"
-        } else {
-            lastComposedHostPTS = nil
-            lastPTSSource = "host clock 兜底"
-        }
+        // PTS 统一由 tick 以 host clock 盖戳：hostTime(forItemTime:) 在 AVPlayer 与 AVPlayerItemVideoOutput 上均不存在
+        // （第 59/60 跑编译实证），itemTime→hostTime 换算路作废；显示层 controlTimebase 同以 host clock 为源，盖戳天然自洽
+        lastComposedHostPTS = nil
+        lastPTSSource = "host clock"
         ciContext.render(canvas, to: out)
     }
 }
